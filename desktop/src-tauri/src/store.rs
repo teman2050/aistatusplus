@@ -93,19 +93,34 @@ fn reset_target_after(anchor: SystemTime, reset: &str) -> Option<SystemTime> {
     Some(target.into())
 }
 
-/// A quota block is over once its stated reset moment has passed. The block freezes the
-/// transcript (hooks stop firing, nothing new is written), so the file mtime is when the limit
-/// line was reported — that's the anchor for resolving "9:30pm" to an absolute moment.
-/// Without this, the frozen tail keeps re-flagging the pause and the countdown rolls into tomorrow.
-pub(crate) fn quota_reset_passed(path: &str, reset: &str) -> bool {
+/// A quota block is over once its stated reset moment has passed. Resolving a bare clock ("1:20am")
+/// to an absolute moment needs an anchor: when the limit was *reported*. `reported_at` is the limit
+/// line's own timestamp; mtime is only a fallback for lines that carry none.
+///
+/// The mtime is not trustworthy as the anchor: a blocked session keeps getting touched (Claude Code
+/// appends `last-prompt` / `mode` records whenever the user pokes it), so the mtime can drift past
+/// the stated reset — and then "1:20am" resolves to *tomorrow's* 1:20am, the block never expires,
+/// and the frozen tail re-pauses the tool for hours while other sessions run fine.
+pub(crate) fn quota_reset_passed(path: &str, reset: &str, reported_at: Option<SystemTime>) -> bool {
     const GRACE: Duration = Duration::from_secs(60); // absorb provider/client clock skew
-    let Ok(mtime) = fs::metadata(path).and_then(|m| m.modified()) else {
-        return false;
+    let anchor = match reported_at {
+        Some(t) => t,
+        None => match fs::metadata(path).and_then(|m| m.modified()) {
+            Ok(mtime) => mtime,
+            Err(_) => return false,
+        },
     };
-    let Some(target) = reset_target_after(mtime, reset) else {
+    let Some(target) = reset_target_after(anchor, reset) else {
         return false; // unparseable (weekly texts): keep the pause, PAUSED_REMOVE_TTL reclaims it
     };
     SystemTime::now() >= target + GRACE
+}
+
+/// The `timestamp` of a transcript line (RFC3339), if it has one.
+fn line_timestamp(line: &str) -> Option<SystemTime> {
+    let v: serde_json::Value = serde_json::from_str(line).ok()?;
+    let ts = v.get("timestamp")?.as_str()?;
+    chrono::DateTime::parse_from_rfc3339(ts).ok().map(SystemTime::from)
 }
 
 fn reset_looks_like_clock(reset: Option<&String>) -> bool {
@@ -129,8 +144,9 @@ fn reset_looks_like_clock(reset: Option<&String>) -> bool {
 #[derive(Debug, PartialEq)]
 pub(crate) enum Blocked {
     /// Usage limit: kind = "weekly"/"session"/"quota" (only labeled when the message says so, otherwise neutral);
-    /// reset = the raw reset-time text (may be empty).
-    Quota { kind: &'static str, reset: Option<String> },
+    /// reset = the raw reset-time text (may be empty); at = when the limit line was written, the anchor
+    /// that resolves a bare clock reset to an absolute moment (see `quota_reset_passed`).
+    Quota { kind: &'static str, reset: Option<String>, at: Option<SystemTime> },
     Throttled, // transient throttle (429/overloaded), auto-retrying
     Clear,     // not blocked, or recovered
 }
@@ -180,7 +196,7 @@ pub(crate) fn transcript_limit(path: &str) -> Blocked {
             } else {
                 "quota"
             };
-            state = Blocked::Quota { kind, reset };
+            state = Blocked::Quota { kind, reset, at: line_timestamp(line) };
         } else if throttle {
             state = Blocked::Throttled;
         }
@@ -468,9 +484,9 @@ impl Store {
                 // all display text (quota/throttle/recovery) is localized on the frontend by status; the backend sends only
                 // status semantics + quota_reset ("kind|reset", for the frontend to compute the countdown / absolute reset time), no hardcoded summary.
                 match (t.visible_status.as_str(), &blocked) {
-                    ("running" | "waiting" | "paused", Blocked::Quota { kind, reset }) => {
+                    ("running" | "waiting" | "paused", Blocked::Quota { kind, reset, at }) => {
                         let reset_txt = reset.clone().unwrap_or_default();
-                        if quota_reset_passed(&path, &reset_txt) {
+                        if quota_reset_passed(&path, &reset_txt, *at) {
                             // the stated reset moment passed while the tail stayed frozen: the block
                             // is over and the session is simply idle — reclaim a paused row rather
                             // than letting the countdown run past its own reset; never (re)pause
@@ -649,7 +665,7 @@ mod tests {
     }
 
     #[test]
-    fn quota_reset_passed_uses_transcript_mtime_as_anchor() {
+    fn quota_reset_passed_falls_back_to_transcript_mtime() {
         use chrono::{DateTime, Local};
         let dir = std::env::temp_dir().join(format!("asb-quota-test-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
@@ -657,9 +673,9 @@ mod tests {
         fs::write(&path, "x").unwrap();
 
         // fresh file (mtime = now): any stated clock is in the future -> still blocked
-        assert!(!quota_reset_passed(path.to_str().unwrap(), "9:30pm"));
+        assert!(!quota_reset_passed(path.to_str().unwrap(), "9:30pm", None));
         // unparseable weekly text -> never auto-expired (PAUSED_REMOVE_TTL reclaims instead)
-        assert!(!quota_reset_passed(path.to_str().unwrap(), "next Monday 9am"));
+        assert!(!quota_reset_passed(path.to_str().unwrap(), "next Monday 9am", None));
 
         // limit reported 6h ago stating a reset 5h ago -> expired
         let anchor = SystemTime::now() - Duration::from_secs(6 * 3600);
@@ -667,7 +683,35 @@ mod tests {
         f.set_times(fs::FileTimes::new().set_modified(anchor)).unwrap();
         let stated: DateTime<Local> = DateTime::from(anchor + Duration::from_secs(3600));
         let reset = stated.format("%H:%M").to_string();
-        assert!(quota_reset_passed(path.to_str().unwrap(), &reset));
+        assert!(quota_reset_passed(path.to_str().unwrap(), &reset, None));
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn quota_reset_passed_anchors_on_the_limit_line_not_a_later_touch() {
+        use chrono::{DateTime, Local};
+        let dir = std::env::temp_dir().join(format!("asb-quota-anchor-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("transcript.jsonl");
+        fs::write(&path, "x").unwrap();
+
+        // limit reported 3h ago, stating a reset 2h ago; afterwards the blocked session got touched
+        // (Claude Code appends last-prompt/mode records), dragging the mtime to now — past the reset.
+        // Anchored on the mtime, "1:20am" would resolve to tomorrow and the block would never expire.
+        let reported = SystemTime::now() - Duration::from_secs(3 * 3600);
+        let stated: DateTime<Local> = DateTime::from(reported + Duration::from_secs(3600));
+        let reset = stated.format("%H:%M").to_string();
+
+        let p = path.to_str().unwrap();
+        assert!(
+            !quota_reset_passed(p, &reset, None),
+            "mtime anchor (now) rolls the stated clock to tomorrow — the stuck-quota bug"
+        );
+        assert!(
+            quota_reset_passed(p, &reset, Some(reported)),
+            "anchored on the limit line's own timestamp, the reset is correctly seen as passed"
+        );
 
         fs::remove_dir_all(&dir).ok();
     }
@@ -1027,7 +1071,8 @@ mod tests {
             transcript_limit(&p),
             Blocked::Quota {
                 kind: "session",
-                reset: Some("9:30pm".to_string())
+                reset: Some("9:30pm".to_string()),
+                at: None
             }
         );
         let _ = std::fs::remove_file(&path);
@@ -1049,7 +1094,8 @@ mod tests {
             transcript_limit(&p),
             Blocked::Quota {
                 kind: "weekly",
-                reset: Some("Monday 9am".to_string())
+                reset: Some("Monday 9am".to_string()),
+                at: None
             }
         );
         let _ = std::fs::remove_file(&path);
@@ -1069,7 +1115,7 @@ mod tests {
         let p = path.to_string_lossy().to_string();
         assert_eq!(
             transcript_limit(&p),
-            Blocked::Quota { kind: "quota", reset: None },
+            Blocked::Quota { kind: "quota", reset: None, at: None },
             "kind unstated -> neutral quota, don't guess 5h/weekly"
         );
         let _ = std::fs::remove_file(&path);
@@ -1091,9 +1137,36 @@ mod tests {
             transcript_limit(&p),
             Blocked::Quota {
                 kind: "session",
-                reset: Some("2:50 PM".to_string())
+                reset: Some("2:50 PM".to_string()),
+                at: None
             },
             "Claude's current usage-limit text has no explicit session word, but a clock reset means the 5h/session window"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn transcript_limit_captures_the_limit_lines_timestamp() {
+        use std::io::Write;
+        let mut path = std::env::temp_dir();
+        path.push(format!("asb_limit_ts_{}.jsonl", std::process::id()));
+        let mut f = std::fs::File::create(&path).unwrap();
+        writeln!(
+            f,
+            "{{\"timestamp\":\"2026-07-14T16:05:19.917Z\",\"isApiErrorMessage\":true,\"message\":\"You've hit your session limit · resets 1:20am (Asia/Shanghai)\"}}"
+        )
+        .unwrap();
+        let expected: SystemTime = chrono::DateTime::parse_from_rfc3339("2026-07-14T16:05:19.917Z")
+            .unwrap()
+            .into();
+        assert_eq!(
+            transcript_limit(&path.to_string_lossy()),
+            Blocked::Quota {
+                kind: "session",
+                reset: Some("1:20am".to_string()),
+                at: Some(expected)
+            },
+            "the reset clock is anchored on when the limit was reported, so the timestamp must survive the scan"
         );
         let _ = std::fs::remove_file(&path);
     }

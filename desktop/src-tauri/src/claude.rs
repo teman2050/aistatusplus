@@ -136,7 +136,7 @@ fn transcript_meta(path: &Path) -> (String, String) {
 fn scan_blocked(base: &Path) -> HashMap<String, ClaudeQuota> {
     let mut active = HashMap::new();
     for path in recent_transcripts(base) {
-        let Blocked::Quota { kind, reset } = transcript_limit(&path.to_string_lossy()) else {
+        let Blocked::Quota { kind, reset, at } = transcript_limit(&path.to_string_lossy()) else {
             continue;
         };
         // a limit whose stated reset moment already passed is over — the tail just never
@@ -145,6 +145,7 @@ fn scan_blocked(base: &Path) -> HashMap<String, ClaudeQuota> {
         if quota_reset_passed(
             &path.to_string_lossy(),
             reset.as_deref().unwrap_or_default(),
+            at,
         ) {
             continue;
         }
