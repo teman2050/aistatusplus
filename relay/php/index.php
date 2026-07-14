@@ -146,7 +146,9 @@ function usage_names(string $dir, string $nodeId, array $body): void {
     $nodeName = (string)($body['name'] ?? '');
     $want = [];
     if ($nodeName !== '' && ($cur['nodes'][$nodeId] ?? '') !== $nodeName) $want['nodes'][$nodeId] = $nodeName;
-    foreach (($body['tools'] ?? []) as $t) {
+    $tools = $body['tools'] ?? null;
+    if (!is_array($tools)) $tools = [];   // 脏载荷不能让 foreach 抛 warning（会把 HTML 混进 JSON 响应）
+    foreach ($tools as $t) {
         if (!is_array($t)) continue;
         $id = (string)($t['tool_id'] ?? '');
         $nm = (string)($t['tool_name'] ?? '');
@@ -214,20 +216,43 @@ if ($method === 'GET' && $path === '/api/usage/series') {
     if ($days < 1) $days = 1;
     if ($days > 366) $days = 366;
 
-    // 要看的日期窗口（服务器本地时区），顺带收集涉及哪几个月的分片
+    // 台账里的「天」是【节点上报的本地日期】，而这里的时钟是【中转服务器的】—— 两者不是一回事。
+    // 宝塔/VPS 的 PHP 常常没配 date.timezone、默认走 UTC；用户在 UTC+8 的话，每天有 8 小时
+    // 「节点的今天」比「服务器的今天」快一天，那一天的用量就会掉出窗口，图上看不到今天。
+    // 所以窗口的结束日取【服务器今天】和【台账里最新一天】的较大者；同时最多只容忍快 1 天，
+    // 免得某台机器时钟乱飞（比如设成 2030 年）把整个窗口拖到没有数据的未来去。
+    $loadMonths = function (array $months) use ($dataDir): array {
+        $led = [];
+        foreach (array_keys($months) as $m) {
+            if (!usage_valid_month($m)) continue;
+            foreach (load_json(usage_file($dataDir, $m)) as $day => $byNode) {
+                if (is_array($byNode) && usage_valid_day((string)$day)) $led[$day] = $byNode;
+            }
+        }
+        return $led;
+    };
+    // 先把可能相关的月份都读进来（含「明天」所在月，以覆盖跨月的时区超前）
+    $probe = [];
+    foreach ([$now - $days * 86400, $now, $now + 86400] as $t) $probe[date('Y-m', $t)] = true;
+    $ledger = $loadMonths($probe);
+
+    $serverToday = date('Y-m-d', $now);
+    $maxAhead = date('Y-m-d', $now + 86400);
+    $end = $serverToday;
+    foreach (array_keys($ledger) as $day) {          // ISO 日期，字符串比较即可
+        if ($day > $end && $day <= $maxAhead) $end = $day;
+    }
+    $endTs = strtotime($end . ' 00:00:00 UTC');
     $dates = [];
     $months = [];
     for ($i = $days - 1; $i >= 0; $i--) {
-        $d = date('Y-m-d', $now - $i * 86400);
+        $d = gmdate('Y-m-d', $endTs - $i * 86400);
         $dates[] = $d;
         $months[substr($d, 0, 7)] = true;
     }
-    $ledger = [];
+    // 最终窗口可能跨到还没读的月份（比如 90 天），补读
     foreach (array_keys($months) as $m) {
-        if (!usage_valid_month($m)) continue;
-        foreach (load_json(usage_file($dataDir, $m)) as $day => $byNode) {
-            if (is_array($byNode)) $ledger[$day] = $byNode;
-        }
+        if (!isset($probe[$m])) { $ledger += $loadMonths([$m => true]); }
     }
 
     // tool -> node -> day -> tokens
