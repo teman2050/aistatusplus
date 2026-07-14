@@ -82,15 +82,15 @@ mod tests {
     use super::*;
     use crate::store::{IncomingEvent, Store};
 
-    fn store_with_running_task() -> Arc<Mutex<Store>> {
+    fn store_with_running_codex_task() -> Arc<Mutex<Store>> {
         let mut s = Store::new();
         s.apply(IncomingEvent {
-            tool_id: "claude_code".to_string(),
+            tool_id: "codex".to_string(),
             event_type: "task_started".to_string(),
-            workspace: Some("aistatus".to_string()),
+            workspace: Some("aistatusplus".to_string()),
             cwd: None,
-            session_id: None,
-            task_id: Some("t1".to_string()),
+            session_id: Some("codex-session-1".to_string()),
+            task_id: Some("codex-session-1".to_string()),
             status: None,
             message: Some("editing server.rs".to_string()),
             tokens: None,
@@ -102,16 +102,21 @@ mod tests {
     }
 
     #[test]
-    fn node_body_carries_identity_and_raw_snapshot() {
-        let store = store_with_running_task();
+    fn node_body_carries_codex_status_to_relay_snapshot() {
+        let store = store_with_running_codex_task();
         let body = node_body(&store, "node-abc", "PC-A");
         assert_eq!(body["id"], "node-abc");
         assert_eq!(body["name"], "PC-A");
         // raw snapshot shape (same as the frontend consumes): tools + tasks + network
         let tools = body["tools"].as_array().unwrap();
-        assert!(tools.iter().any(|t| t["tool_id"] == "claude_code"));
+        assert!(tools.iter().any(|t| t["tool_id"] == "codex"));
         let tasks = body["tasks"].as_array().unwrap();
-        assert!(tasks.iter().any(|t| t["visible_status"] == "running"));
+        assert!(tasks.iter().any(|t| {
+            t["tool_id"] == "codex"
+                && t["task_id"] == "codex-session-1"
+                && t["workspace"] == "aistatusplus"
+                && t["visible_status"] == "running"
+        }));
         assert!(body["network"].as_str().is_some());
     }
 }

@@ -46,12 +46,12 @@ export function toolBadge(
  * It only distinguishes tools; the vivid attention stays on the status icons — the thin bar is unobtrusive.
  * Colors come from the real logos; don't change them casually:
  * - Claude / Anthropic: clay
- * - Codex: the Codex.app icon's main color (blue-violet), sampled from icon-codex-dark-color.png
+ * - ChatGPT (Codex data source): ChatGPT/OpenAI green
  * - Cursor: a mostly black-and-white brand with no established accent, so a neutral silver-gray
  */
 const TOOL_ACCENTS: Record<string, string> = {
   claude_code: "#d97757", // Anthropic clay
-  codex: "#727bf7", // Codex icon blue-violet (sampled main color)
+  codex: "#10a37f", // ChatGPT/OpenAI green
   cursor: "#9b9ea6", // monochrome brand -> neutral silver-gray
 };
 

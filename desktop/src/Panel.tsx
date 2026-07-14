@@ -1,5 +1,5 @@
-import { useEffect, useState } from "react";
-import type { MouseEvent as ReactMouseEvent } from "react";
+import { useEffect, useRef, useState } from "react";
+import type { KeyboardEvent, MouseEvent as ReactMouseEvent } from "react";
 import { LogicalSize } from "@tauri-apps/api/dpi";
 import { ToolSection } from "./components/ToolSection";
 import { IN_TAURI, useConfig } from "./core/config";
@@ -8,7 +8,7 @@ import { useAgentState } from "./core/useAgentState";
 
 const TOOLS: { id: string; name: string }[] = [
   { id: "claude_code", name: "Claude Code" },
-  { id: "codex", name: "Codex" },
+  { id: "codex", name: "ChatGPT" },
   { id: "cursor", name: "Cursor" },
 ];
 const IS_WINDOWS = navigator.userAgent.includes("Windows");
@@ -21,6 +21,56 @@ function Toggle({ on, onClick }: { on: boolean; onClick: () => void }) {
     <button className={on ? "sw on" : "sw"} onClick={onClick} aria-pressed={on}>
       <span className="sw-knob" />
     </button>
+  );
+}
+
+function ConfigTextField({
+  value,
+  onCommit,
+  type = "text",
+  placeholder,
+  ariaLabel,
+}: {
+  value: string;
+  onCommit: (value: string) => void;
+  type?: "text" | "password";
+  placeholder?: string;
+  ariaLabel: string;
+}) {
+  const [draft, setDraft] = useState(value);
+  const editing = useRef(false);
+
+  useEffect(() => {
+    if (!editing.current) setDraft(value);
+  }, [value]);
+
+  const commit = () => {
+    editing.current = false;
+    if (draft !== value) onCommit(draft.trim());
+  };
+
+  const handleKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
+    if (event.key === "Enter") event.currentTarget.blur();
+    if (event.key === "Escape") {
+      setDraft(value);
+      event.currentTarget.blur();
+    }
+  };
+
+  return (
+    <input
+      className="panel-input"
+      type={type}
+      aria-label={ariaLabel}
+      placeholder={placeholder}
+      value={draft}
+      onFocus={() => {
+        editing.current = true;
+      }}
+      onChange={(event) => setDraft(event.target.value)}
+      onBlur={commit}
+      onKeyDown={handleKeyDown}
+    />
   );
 }
 
@@ -303,30 +353,28 @@ export default function Panel() {
         <div className="panel-label">{t("sec_relay")}</div>
         <div className="row">
           <span>{t("node_name")}</span>
-          <input
-            className="panel-input"
-            type="text"
+          <ConfigTextField
+            ariaLabel={t("node_name")}
             value={cfg.node_name}
-            onChange={(e) => update({ node_name: e.target.value })}
+            onCommit={(node_name) => update({ node_name })}
           />
         </div>
         <div className="row">
           <span>{t("relay_url")}</span>
-          <input
-            className="panel-input"
-            type="text"
+          <ConfigTextField
+            ariaLabel={t("relay_url")}
             placeholder="https://aistatusplus.whereismytoken.com"
             value={cfg.relay_url}
-            onChange={(e) => update({ relay_url: e.target.value })}
+            onCommit={(relay_url) => update({ relay_url })}
           />
         </div>
         <div className="row">
           <span>{t("relay_token")}</span>
-          <input
-            className="panel-input"
+          <ConfigTextField
+            ariaLabel={t("relay_token")}
             type="password"
             value={cfg.relay_token}
-            onChange={(e) => update({ relay_token: e.target.value })}
+            onCommit={(relay_token) => update({ relay_token })}
           />
         </div>
         <div className="panel-onboard-hint">{t("relay_hint")}</div>
