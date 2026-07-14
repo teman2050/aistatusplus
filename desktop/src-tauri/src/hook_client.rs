@@ -277,7 +277,7 @@ fn build_codex_event(data: &Value) -> Option<Value> {
         .unwrap_or("turn");
     let cwd = data["cwd"].as_str().unwrap_or("");
     let workspace = if cwd.is_empty() {
-        "Codex".to_string()
+        "ChatGPT".to_string()
     } else {
         workspace_from_cwd(cwd)
     };

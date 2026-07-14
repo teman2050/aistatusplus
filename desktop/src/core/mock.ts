@@ -5,7 +5,7 @@ export function mockSnapshot(): Snapshot {
     network: "ok",
     tools: [
       { tool_id: "claude_code", tool_name: "Claude Code", status: "connected", updated_at: "" },
-      { tool_id: "codex", tool_name: "Codex", status: "connected", updated_at: "" },
+      { tool_id: "codex", tool_name: "ChatGPT", status: "connected", updated_at: "" },
       { tool_id: "cursor", tool_name: "Cursor", status: "connected", updated_at: "" },
     ],
     tasks: [

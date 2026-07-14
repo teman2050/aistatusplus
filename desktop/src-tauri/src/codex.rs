@@ -91,7 +91,7 @@ fn workspace_from_cwd(cwd: &str) -> String {
         .rsplit(|c| c == '/' || c == '\\')
         .next()
         .filter(|s| !s.is_empty())
-        .unwrap_or("Codex")
+        .unwrap_or("ChatGPT")
         .to_string();
     normalize_workspace_name(&basename)
 }
@@ -156,10 +156,16 @@ fn recently_modified(path: &PathBuf, window: Duration) -> bool {
         .unwrap_or(false)
 }
 
-fn read_first_line(path: &PathBuf) -> Option<String> {
+fn read_session_meta(path: &PathBuf) -> Option<(String, String)> {
     use std::io::BufRead;
     let f = fs::File::open(path).ok()?;
-    std::io::BufReader::new(f).lines().next()?.ok()
+    // Codex normally writes session_meta first, but newer producers may prepend a
+    // small bootstrap record. Keep this bounded so opening a large rollout stays cheap.
+    std::io::BufReader::new(f)
+        .lines()
+        .take(16)
+        .filter_map(Result::ok)
+        .find_map(|line| parse_session_meta(&line))
 }
 
 fn read_tail(path: &PathBuf) -> Vec<String> {
@@ -274,9 +280,9 @@ fn scan_active(base: &PathBuf) -> HashMap<String, (String, &'static str, String)
             let Some(status) = turn_status(&tail) else {
                 continue;
             };
-            // read only the first line (session_meta); don't read the whole rollout for one line (can be several MB)
-            let first = read_first_line(&path);
-            if let Some((sid, ws)) = first.as_deref().and_then(parse_session_meta) {
+            // Search only the bounded rollout prefix for session_meta; never read the full
+            // file here because active rollouts can be several MB.
+            if let Some((sid, ws)) = read_session_meta(&path) {
                 active.insert(
                     format!("codex-{sid}"),
                     (ws, status, path.to_string_lossy().to_string()),
@@ -373,7 +379,7 @@ pub fn start(store: Arc<Mutex<Store>>) {
                 // turns that disappeared (finished) -> done
                 for id in prev.keys() {
                     if !active.contains_key(id) {
-                        s.apply(event("codex", "task_done", id, "Codex", "", None));
+                        s.apply(event("codex", "task_done", id, "ChatGPT", "", None));
                     }
                 }
                 // tool presence: online only while Codex was used recently. Emitted after the
@@ -402,6 +408,9 @@ pub fn start(store: Arc<Mutex<Store>>) {
 }
 
 fn dirs_codex_sessions() -> PathBuf {
+    if let Some(home) = std::env::var_os("CODEX_HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(home).join("sessions");
+    }
     let home = std::env::var("HOME")
         .or_else(|_| std::env::var("USERPROFILE"))
         .unwrap_or_default();
@@ -516,11 +525,31 @@ mod tests {
     }
 
     #[test]
+    fn read_session_meta_tolerates_prefixed_bootstrap_record() {
+        let path = std::env::temp_dir().join(format!(
+            "asb_codex_meta_{}.jsonl",
+            std::process::id()
+        ));
+        let content = concat!(
+            r#"{"type":"world_state","payload":{"full":true}}"#,
+            "\n",
+            r#"{"type":"session_meta","payload":{"id":"new-session","cwd":"/tmp/my-project"}}"#,
+            "\n",
+        );
+        fs::write(&path, content).unwrap();
+        assert_eq!(
+            read_session_meta(&path),
+            Some(("new-session".to_string(), "my-project".to_string()))
+        );
+        fs::remove_file(path).ok();
+    }
+
+    #[test]
     fn workspace_from_cwd_basename() {
         assert_eq!(workspace_from_cwd("/a/b/SizeKit/"), "SizeKit");
         assert_eq!(workspace_from_cwd("/a/b/SizeKit"), "SizeKit");
         assert_eq!(workspace_from_cwd(r"C:\Users\Admin\proj\LifeAdminPet\"), "LifeAdminPet");
-        assert_eq!(workspace_from_cwd(""), "Codex");
+        assert_eq!(workspace_from_cwd(""), "ChatGPT");
     }
 
     #[test]

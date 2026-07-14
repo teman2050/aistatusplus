@@ -274,7 +274,7 @@ pub struct TaskView {
 fn display_name(tool_id: &str) -> String {
     match tool_id {
         "claude_code" => "Claude Code".to_string(),
-        "codex" => "Codex".to_string(),
+        "codex" => "ChatGPT".to_string(),
         "cursor" => "Cursor".to_string(),
         other => {
             let mut chars = other.chars();
@@ -696,7 +696,7 @@ mod tests {
         let tools = s.tools_snapshot();
         assert_eq!(tools.len(), 1);
         assert_eq!(tools[0].tool_id, "codex");
-        assert_eq!(tools[0].tool_name, "Codex");
+        assert_eq!(tools[0].tool_name, "ChatGPT");
         assert_eq!(tools[0].status, "connected");
     }
 
