@@ -1,0 +1,20 @@
+# 本地凭据，切勿提交（含真实 Wi-Fi 密码）
+firmware/**/user_config.h
+
+# relay 机密与运行时数据
+relay/php/config.local.php
+relay/**/aisp-relay-data/
+relay/**/data/*.json
+
+# 构建产物
+build/
+*.bin
+*.elf
+
+# 依赖
+node_modules/
+target/
+
+# 系统
+.DS_Store
+Thumbs.db

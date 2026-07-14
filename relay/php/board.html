@@ -1,0 +1,280 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<link rel="icon" href="data:," />
+<title>AIStatus+ · 全部电脑</title>
+<style>
+  :root{
+    --bg:#14161b; --card:#1c1f27; --card2:#232733; --hair:rgba(255,255,255,.1); --hair2:rgba(255,255,255,.16);
+    --fg:#f0f2f5; --dim:#c4c9d2; --dim2:#9aa0ab; --devbar:#1b2b4d;
+    --green:#2ee27f; --yellow:#ffc94d; --red:#ff6060; --pause:#9a7cff; --done:#4aa3ff; --idle:#6e7681;
+  }
+  *{box-sizing:border-box}
+  html,body{height:100%}
+  body{margin:0;background:var(--bg);color:var(--fg);font:13px/1.5 "SF Pro Text","PingFang SC","Microsoft YaHei",system-ui,sans-serif;-webkit-font-smoothing:antialiased}
+  button{font-family:inherit}
+  code{font-family:ui-monospace,Menlo,Consolas,monospace}
+
+  /* ---------- 头部 ---------- */
+  header{display:flex;align-items:center;gap:10px;padding:10px 16px;border-bottom:1px solid var(--hair);position:sticky;top:0;background:var(--bg);z-index:2}
+  header h1{font-size:15px;margin:0;font-weight:650;letter-spacing:.5px}
+  header .conn{font-size:12px;color:var(--dim)}
+  header .conn.on{color:var(--green)}
+  header .conn.err{color:var(--red)}
+  header .sp{margin-left:auto}
+  .hbtn{background:var(--card2);color:var(--fg);border:1px solid var(--hair);border-radius:8px;padding:6px 12px;font-size:12px;cursor:pointer;margin-left:6px}
+  .hbtn:hover{border-color:var(--hair2);background:#2a2f3d}
+
+  .wrap{max-width:600px;margin:0 auto;padding:12px}
+
+  /* ---------- 空状态引导 ---------- */
+  .onboard{background:var(--card);border:1px solid var(--hair);border-radius:14px;padding:26px 22px;text-align:center;margin-top:22px}
+  .onboard .ok{display:inline-block;color:var(--green);font-size:13px;font-weight:600;background:rgba(46,226,127,.12);padding:4px 12px;border-radius:20px;margin-bottom:14px}
+  .onboard h2{font-size:19px;margin:0 0 10px;font-weight:650;color:var(--fg)}
+  .onboard p{font-size:14px;line-height:1.7;color:var(--dim);margin:0 auto 16px;max-width:420px}
+  .relaybox{display:inline-flex;align-items:center;gap:8px;background:var(--card2);border:1px solid var(--hair);border-radius:9px;padding:8px 10px;margin-bottom:18px;max-width:100%}
+  .relaybox code{color:var(--fg);font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .primary{background:var(--green);color:#08160d;border:none;border-radius:9px;padding:11px 20px;font-size:14px;font-weight:650;cursor:pointer}
+  .primary:hover{filter:brightness(1.06)}
+  .copybtn{background:var(--card2);color:var(--dim);border:1px solid var(--hair);border-radius:7px;padding:5px 10px;font-size:12px;cursor:pointer;white-space:nowrap}
+  .copybtn:hover{color:var(--fg);border-color:var(--hair2)}
+  .copybtn.done{color:var(--green);border-color:var(--green)}
+
+  /* ---------- 设备树（沿用已验证的 AI status 渲染） ---------- */
+  .dev{border:1px solid var(--hair);border-radius:10px;overflow:hidden;margin-bottom:10px}
+  .dev-head{display:flex;align-items:center;gap:9px;background:rgba(255,255,255,.05);padding:8px 12px}
+  .dev-head .d{width:9px;height:9px;border-radius:50%;flex:none;background:var(--green)}
+  .dev-head .d.off{background:var(--idle)}
+  .dev-head .nm{font-weight:650;font-size:14px}
+  .dev-head .off{color:var(--dim2);font-size:12px}
+  .dev-head .x{margin-left:auto;color:var(--dim2);cursor:pointer;font-size:15px;padding:0 6px;line-height:1}
+  .dev-head .x:hover{color:var(--red)}
+  .dev-body{padding:2px 8px 6px}
+  .tool-section{position:relative;padding:7px 4px 7px 13px}
+  .tool-section+.tool-section,.compact-row+.compact-row{border-top:1px solid var(--hair)}
+  .tool-section::before,.compact-row::before{content:"";position:absolute;left:2px;top:9px;bottom:9px;width:3px;border-radius:3px;background:var(--accent,#6b6e75)}
+  .tool-header{display:flex;align-items:center;justify-content:space-between;gap:6px;padding:0 0 2px;min-width:0}
+  .tool-name{flex:0 1 auto;min-width:0;font-weight:650;font-size:13px;color:var(--fg);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .tool-quota-warnings{margin-left:auto;color:var(--yellow);font-size:12px;font-weight:600;white-space:nowrap;overflow:hidden;font-variant-numeric:tabular-nums}
+  .tool-quota-blocked{margin-left:auto;display:inline-flex;align-items:center;gap:5px;color:var(--red);font-size:12px;font-weight:600;white-space:nowrap;overflow:hidden}
+  .idle-text{color:var(--dim)}
+  .quota-text{flex:1 1 auto;color:var(--fg);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-variant-numeric:tabular-nums}
+  .compact-row{display:flex;align-items:center;gap:10px;min-height:34px;padding:9px 4px 9px 13px}
+  .compact-row .tool-name{flex:1 1 auto}
+  .task-row{display:flex;align-items:center;gap:8px;padding:2px 0;line-height:22px}
+  .task-name{flex:0 0 auto;max-width:90px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--fg);font-weight:550}
+  .task-tokens,.task-time{flex:0 0 auto;color:var(--dim2);font-size:11px;font-variant-numeric:tabular-nums}
+  .marquee{flex:1 1 auto;overflow:hidden;white-space:nowrap;display:flex;color:var(--dim);-webkit-mask-image:linear-gradient(90deg,#000 88%,transparent);mask-image:linear-gradient(90deg,#000 88%,transparent)}
+  .marquee-inner{flex:0 0 auto}
+  .marquee.scrolling .marquee-inner{animation:marquee 12s linear infinite;padding-right:32px}
+  .status-icon{flex:0 0 18px;width:18px;height:18px;border-radius:50%;border:2px solid var(--dim);display:inline-flex;align-items:center;justify-content:center;font-size:11px;font-weight:700;line-height:1}
+  .status-icon.running{border-color:var(--green);border-top-color:transparent;color:transparent;animation:spin 1.6s linear infinite}
+  .status-icon.waiting{border-color:var(--yellow);color:var(--yellow)}
+  .status-icon.error{border-color:var(--red);color:var(--red)}
+  .status-icon.done_event{border-color:var(--green);color:var(--green)}
+  .status-icon.paused{border-color:var(--yellow);color:var(--yellow)}
+  .status-icon.stale,.status-icon.net-flaky{border-color:var(--yellow);color:var(--yellow);animation:blink .9s step-start infinite}
+  .status-icon.net-down{border-color:var(--red);color:var(--red)}
+  .status-icon.online{border-color:var(--green);color:transparent;font-size:0}
+  .quota-icon{flex:0 0 18px;width:18px;text-align:center;color:var(--red);font-size:15px}
+  @keyframes blink{50%{opacity:.2}} @keyframes spin{to{transform:rotate(360deg)}}
+  @keyframes marquee{from{transform:translateX(0)}to{transform:translateX(-100%)}}
+
+  /* ---------- 管理面板 ---------- */
+  .mgmt{background:var(--card);border:1px solid var(--hair);border-radius:12px;padding:16px;margin-bottom:12px}
+  .mgmt h3{margin:0 0 4px;font-size:14px;font-weight:650}
+  .mgmt .hint{color:var(--dim2);font-size:12px;margin:0 0 12px}
+  .mgmt .add{display:flex;gap:8px;margin-bottom:10px}
+  .mgmt input{flex:1;background:var(--card2);border:1px solid var(--hair);border-radius:8px;color:var(--fg);font-size:13px;padding:8px 10px}
+  .mgmt input:focus{outline:none;border-color:var(--green)}
+  .newtok{margin:10px 0;padding:12px;background:rgba(46,226,127,.1);border:1px solid rgba(46,226,127,.35);border-radius:9px}
+  .newtok .lb{color:var(--dim);font-size:12px;margin-bottom:6px}
+  .newtok .row{display:flex;align-items:center;gap:8px}
+  .newtok code{flex:1;color:var(--green);font-weight:650;font-size:13px;word-break:break-all}
+  .trow{display:flex;align-items:center;gap:10px;padding:9px 0;border-top:1px solid var(--hair)}
+  .trow .lbl{font-weight:600;min-width:88px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .trow .st{font-size:12px;color:var(--dim2);flex:1}
+  .trow .st.on{color:var(--green)}
+  .trow .del{background:none;border:none;color:var(--dim2);cursor:pointer;font-size:12px}
+  .trow .del:hover{color:var(--red)}
+
+  /* ---------- 登录门 ---------- */
+  .auth{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;padding:20px;background:var(--bg)}
+  .authcard{width:320px;max-width:100%;background:var(--card);border:1px solid var(--hair);border-radius:16px;padding:26px 24px}
+  .authcard h2{margin:0 0 6px;font-size:20px;font-weight:700}
+  .authcard p{margin:0 0 18px;color:var(--dim);font-size:13px;line-height:1.6}
+  .authcard input{width:100%;background:var(--card2);border:1.5px solid var(--hair);border-radius:9px;color:var(--fg);font-size:15px;padding:11px;box-sizing:border-box}
+  .authcard input:focus{outline:none;border-color:var(--green)}
+  .authcard input.bad{border-color:var(--red)}
+  .authcard .go{margin-top:14px;width:100%;background:var(--green);color:#08160d;border:none;border-radius:9px;padding:12px;font-size:15px;font-weight:650;cursor:pointer}
+  .authcard .go:disabled{opacity:.6;cursor:default}
+  .authcard .msg{margin-top:12px;min-height:18px;font-size:13px;font-weight:600}
+  .authcard .msg.err{color:var(--red)}
+  .empty{color:var(--dim);text-align:center;padding:30px}
+</style>
+</head>
+<body>
+  <!-- 主界面 -->
+  <div id="dash" hidden>
+    <header>
+      <h1>AIStatus+</h1>
+      <span class="conn" id="conn">连接中…</span>
+      <span class="sp"></span>
+      <button class="hbtn" id="manage">管理</button>
+      <button class="hbtn" id="mode">折叠</button>
+      <button class="hbtn" id="logout">退出</button>
+    </header>
+    <div class="wrap">
+      <div class="mgmt" id="mgmt" hidden></div>
+      <div id="list"></div>
+    </div>
+  </div>
+
+  <!-- 登录门 -->
+  <div class="auth" id="auth">
+    <div class="authcard">
+      <h2>AIStatus+</h2>
+      <p>输入访问令牌查看你所有电脑的 AI 运行状态。</p>
+      <input id="tokin" type="password" placeholder="访问令牌 (access token)" autocomplete="off" />
+      <button class="go" id="go">进入</button>
+      <div class="msg" id="msg"></div>
+    </div>
+  </div>
+
+<script>
+// ===== i18n / status.ts 移植（与桌面 AI status 一致）=====
+const T={online:"在线",lost:"失联，等待恢复",q_throttled:"服务限流，重试中",working:"处理中",waiting_input:"等待输入",failed:"执行失败",net_down:"断网",net_flaky:"网络抖动",q_5h:"5h配额",q_weekly:"周配额",q_generic:"配额",q_reached:"用完",q_left:"还剩"};
+const GLYPHS={running:"▶",waiting:"?",error:"×",done_event:"✓",paused:"‖",stale:"⇄"};
+const BADGE_ORDER=["error","waiting","paused","running","stale","done_event"];
+const TOOL_ACCENTS={claude_code:"#d97757",codex:"#727bf7",cursor:"#9b9ea6"};
+const toolAccent=id=>TOOL_ACCENTS[id]||"#6b6e75";
+function taskText(t){if(t.visible_status==="stale")return T.lost;if(t.visible_status==="paused")return T.q_throttled;if(t.summary)return t.summary;if(t.visible_status==="running")return T.working;if(t.visible_status==="waiting")return T.waiting_input;if(t.visible_status==="error")return T.failed;return"";}
+function formatTokens(n){if(n==null)return"";if(n>=1e6)return(n/1e6).toFixed(1)+"m";if(n>=1e3)return(n/1e3).toFixed(1)+"k";return String(n);}
+function formatElapsed(x){const h=Math.floor(x/3600),m=Math.floor((x%3600)/60),s=Math.floor(x%60),mm=String(m).padStart(2,"0"),ss=String(s).padStart(2,"0");return h>0?`${h}:${mm}:${ss}`:`${mm}:${ss}`;}
+function parseResetToMs(r,now){const m=String(r).trim().match(/^(\d{1,2})(?::(\d{2}))?\s*(am|pm)?$/i);if(!m)return null;let h=parseInt(m[1],10);const mi=m[2]?parseInt(m[2],10):0,ap=(m[3]||"").toLowerCase();if(ap==="pm"&&h<12)h+=12;if(ap==="am"&&h===12)h=0;const d=new Date(now);d.setHours(h,mi,0,0);let tg=d.getTime(),p=false;if(tg<=now){tg+=864e5;p=tg-now>6*36e5;}return{target:tg,passed:p};}
+function formatQuotaRow(hint,now){const[k,r]=String(hint).split("|");const lb=k==="weekly"?T.q_weekly:k==="session"?T.q_5h:T.q_generic;if(!r)return`${lb} ${T.q_reached}`;const res=parseResetToMs(r,now);if(res===null)return`${lb} · ${r}`;const tot=res.passed?0:Math.max(0,Math.floor((res.target-now)/6e4)),h=Math.floor(tot/60),mm=tot%60,cd=h>0?`${h}h${mm}m`:`${mm}m`,cl=new Date(res.target).toLocaleTimeString([],{hour:"2-digit",minute:"2-digit",hour12:false});return`${lb} · ${T.q_left} ${cd} · ${cl}`;}
+function quotaWarnings(u,now){const pl=v=>Math.max(0,Math.min(100,Math.floor(100-v)));const w=(v,re,lb,kd)=>{const p=pl(v);if(p>20)return null;const ms=re*1000;if(re>0&&ms<=now)return null;let t=`${lb} ${p}%`;if(re>0){t+=" · "+(kd==="clock"?new Date(ms).toLocaleTimeString([],{hour:"2-digit",minute:"2-digit",hour12:false}):new Date(ms).toLocaleDateString([],{month:"short",day:"numeric"}));}return{text:t,pct:p};};const h5=w(u.h5_used,u.h5_reset,"5h","clock"),wk=w(u.week_used,u.week_reset,T.q_weekly.replace(/配额/,""),"date");if(wk&&wk.pct<=0)return[wk];return[h5,wk].filter(Boolean);}
+function toolBadge(tasks,net){for(const s of BADGE_ORDER)if(tasks.some(t=>t.visible_status===s))return{glyph:GLYPHS[s],cls:s};if(net==="down")return{glyph:"⇄",cls:"net-down"};if(net==="flaky")return{glyph:"⇄",cls:"net-flaky"};return{glyph:"",cls:"online"};}
+const esc=v=>String(v??"").replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;"}[c]));
+const icon=(cls,g)=>`<span class="status-icon ${esc(cls)}">${g}</span>`;
+function taskRow(t){const tok=(t.tokens!=null)?`<span class="task-tokens">${formatTokens(t.tokens)}</span>`:"";return`<div class="task-row">${icon(t.visible_status,GLYPHS[t.visible_status]||"")}<span class="task-name" title="${esc(t.workspace)}">${esc(t.workspace)}</span><div class="marquee"><span class="marquee-inner">${esc(taskText(t))}</span></div>${tok}<span class="task-time">${formatElapsed(t.elapsed_seconds||0)}</span></div>`;}
+function toolSection(tool,tasks,net,now){const stl=`--accent:${toolAccent(tool.tool_id)}`;const netRow=net!=="ok"?`<div class="task-row">${icon(net==="down"?"net-down":"net-flaky","⇄")}<span class="idle-text">${net==="down"?T.net_down:T.net_flaky}</span></div>`:"";if(tool.quota)return`<section class="tool-section" style="${stl}"><div class="tool-header"><span class="tool-name">${esc(tool.tool_name)}</span><span class="tool-quota-blocked"><span class="quota-icon">◷</span><span class="quota-text">${esc(formatQuotaRow(tool.quota,now))}</span></span></div>${netRow}</section>`;const wn=tool.quota_usage?quotaWarnings(tool.quota_usage,now):[];const wh=wn.length?`<span class="tool-quota-warnings">${wn.map((w,i)=>(i?" / ":"")+esc(w.text)).join("")}</span>`:"";const body=tasks.length?tasks.map(taskRow).join(""):(net==="ok"?`<div class="task-row">${icon("online","")}<span class="idle-text">${T.online}</span></div>`:"");return`<section class="tool-section" style="${stl}"><div class="tool-header"><span class="tool-name">${esc(tool.tool_name)}</span>${wh}</div>${netRow}${body}</section>`;}
+function toolCompact(tool,tasks,net){const b=toolBadge(tasks,net);return`<div class="compact-row" style="--accent:${toolAccent(tool.tool_id)}">${icon(b.cls,b.glyph)}<span class="tool-name">${esc(tool.tool_name)}</span></div>`;}
+function deviceNode(n,now){const tools=n.tools||[],tasks=n.tasks||[],net=n.network||"ok";const byTool=id=>tasks.filter(t=>t.tool_id===id);const body=tools.length?tools.map(tl=>collapsed?toolCompact(tl,byTool(tl.tool_id),net):toolSection(tl,byTool(tl.tool_id),net,now)).join(""):`<div class="tool-section"><span class="idle-text">还没检测到 AI 工具</span></div>`;const del=manageOn?`<span class="x" data-del="${esc(n.id)}" title="删除此电脑">✕</span>`:"";return`<div class="dev"><div class="dev-head"><span class="d ${n.online?'':'off'}"></span><span class="nm">${esc(n.name||n.id)}</span>${n.online?'':'<span class="off">离线</span>'}${del}</div><div class="dev-body">${body}</div></div>`;}
+function applyMarquees(){document.querySelectorAll(".marquee").forEach(o=>{const i=o.querySelector(".marquee-inner");if(i&&i.scrollWidth>o.clientWidth+2&&!o.classList.contains("scrolling")){o.classList.add("scrolling");const d=i.cloneNode(true);d.setAttribute("aria-hidden","true");o.appendChild(d);}});}
+
+// ===== 状态机 + API =====
+const $=id=>document.getElementById(id);
+const BASE=(new URLSearchParams(location.search).get("relay")||"").replace(/\/$/,"");
+const KEY="aisp_access_token";
+let token=localStorage.getItem(KEY)||"";
+let view="auth";           // "auth" | "dash"
+let collapsed=false, manageOn=false, last={nodes:[]}, pollTimer=null;
+
+function setView(v){
+  view=v;
+  $("dash").hidden = v!=="dash";
+  $("auth").style.display = v==="auth" ? "flex" : "none";
+  if(v==="auth"){ stopPoll(); }
+}
+function apiUrl(p){ return BASE+p+(p.includes("?")?"&":"?")+"_="+Date.now(); }   // 时间戳防缓存
+async function api(p,opts){
+  opts=opts||{}; opts.cache="no-store";
+  opts.headers=Object.assign({"X-Token":token}, opts.headers||{});   // 令牌走请求头，不进 URL
+  const r=await fetch(apiUrl(p),opts);
+  if(r.status===401){ sessionExpired(); throw new Error("401"); }
+  return r;
+}
+function sessionExpired(){ token=""; localStorage.removeItem(KEY); setView("auth"); $("msg").textContent="会话已过期，请重新登录"; $("msg").className="msg err"; }
+
+// ---- 登录 ----
+$("go").onclick=login;
+$("tokin").addEventListener("keydown",e=>{ if(e.key==="Enter") login(); });
+async function login(){
+  const v=$("tokin").value.trim(); if(!v){ $("tokin").classList.add("bad"); return; }
+  $("go").disabled=true; $("go").textContent="验证中…"; $("msg").textContent=""; $("tokin").classList.remove("bad");
+  try{
+    const r=await fetch(apiUrl("/api/nodes/summary"),{cache:"no-store",headers:{"X-Token":v}});
+    if(r.status===401){ $("tokin").classList.add("bad"); $("msg").textContent="令牌不对，请重试"; $("msg").className="msg err"; return; }
+    if(!r.ok) throw new Error("HTTP "+r.status);
+    await r.json(); // 确认是合法 JSON
+    token=v; localStorage.setItem(KEY,v);
+    setView("dash"); startPoll();
+  }catch(e){ $("msg").textContent="连不上服务器（"+e.message+"）"; $("msg").className="msg err"; }
+  finally{ $("go").disabled=false; $("go").textContent="进入"; }
+}
+$("logout").onclick=()=>{ token=""; localStorage.removeItem(KEY); manageOn=false; $("mgmt").hidden=true; $("manage").textContent="管理"; $("msg").textContent=""; $("msg").className="msg"; $("tokin").value=""; setView("auth"); };
+
+// ---- 轮询 ----
+function startPoll(){ stopPoll(); tick(); pollTimer=setInterval(tick,2500); }
+function stopPoll(){ if(pollTimer){ clearInterval(pollTimer); pollTimer=null; } }
+async function tick(){
+  try{ const r=await api("/api/nodes/summary"); last=await r.json();
+    const n=(last.nodes||[]).length; $("conn").textContent="已连接 · "+n+" 台"; $("conn").className="conn on"; renderList();
+  }catch(e){ if(e.message!=="401"){ $("conn").textContent="连接失败"; $("conn").className="conn err"; } }
+}
+
+// ---- 主体渲染 ----
+$("mode").onclick=()=>{ collapsed=!collapsed; $("mode").textContent=collapsed?"完整":"折叠"; renderList(); };
+function onboardCard(){
+  return `<div class="onboard">
+    <span class="ok">✓ 已连接</span>
+    <h2>还没有电脑在上报</h2>
+    <p>想让电脑出现在这里：点右上「管理」为每台电脑生成一个令牌，填进那台电脑 AIStatus+ 设置的「云聚合」。</p>
+    <div class="relaybox"><code id="obrelay"></code><button class="copybtn" id="obcopy">复制</button></div>
+    <div><button class="primary" id="obadd">+ 添加设备</button></div>
+  </div>`;
+}
+function renderList(){
+  const nodes=last.nodes||[], now=Date.now();
+  if(!nodes.length){
+    $("list").innerHTML=onboardCard();
+    $("obrelay").textContent=location.origin;
+    $("obcopy").onclick=()=>copy(location.origin,$("obcopy"));
+    $("obadd").onclick=()=>{ if(!manageOn) $("manage").click(); window.scrollTo(0,0); };
+    return;
+  }
+  $("list").innerHTML=nodes.map(n=>deviceNode(n,now)).join(""); applyMarquees();
+  $("list").querySelectorAll("[data-del]").forEach(x=>x.onclick=()=>{ if(confirm("从看板删除这台电脑？（它下次上报还会回来）")) delNode(x.dataset.del); });
+}
+async function delNode(id){ try{ await api("/api/node/delete",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({id})}); tick(); }catch(e){} }
+
+// ---- 管理 ----
+$("manage").onclick=()=>{ manageOn=!manageOn; $("mgmt").hidden=!manageOn; $("manage").textContent=manageOn?"完成":"管理"; if(manageOn)renderMgmt(); renderList(); };
+async function renderMgmt(){
+  let toks=[];
+  try{ toks=(await(await api("/api/admin/tokens")).json()).tokens||[]; }catch(e){ return; }
+  const rows=toks.map(t=>`<div class="trow"><span class="lbl">${esc(t.label||"(未命名)")}</span>
+    <span class="st ${t.online?'on':''}">${t.online?"在线":(t.last_seen?"离线":"未使用")}</span>
+    <button class="copybtn" data-cp="${esc(t.token)}">复制令牌</button>
+    <button class="del" data-deltok="${esc(t.token)}">删除</button></div>`).join("");
+  $("mgmt").innerHTML=`<h3>设备令牌</h3><p class="hint">每台电脑一个令牌，填进它 AIStatus+ 的「云聚合 · 令牌」。中转地址填：<code>${esc(location.origin)}</code></p>
+    <div class="add"><input id="lbl" placeholder="新设备名，如 书房台式机" /><button class="primary" id="addbtn" style="padding:8px 16px">生成令牌</button></div>
+    <div id="newtok"></div>${rows||'<div class="hint">还没有设备令牌，点上面生成一个。</div>'}`;
+  $("addbtn").onclick=async()=>{
+    const label=$("lbl").value.trim();
+    try{ const r=await(await api("/api/admin/tokens",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({label})})).json();
+      if(r.token){ await renderMgmt(); $("newtok").innerHTML=`<div class="newtok"><div class="lb">已为「${esc(label||"设备")}」生成令牌，复制填进那台电脑：</div><div class="row"><code>${esc(r.token)}</code><button class="copybtn" id="cpnew">复制</button></div></div>`; $("cpnew").onclick=()=>copy(r.token,$("cpnew")); }
+    }catch(e){}
+  };
+  $("mgmt").querySelectorAll("[data-cp]").forEach(b=>b.onclick=()=>copy(b.dataset.cp,b));
+  $("mgmt").querySelectorAll("[data-deltok]").forEach(b=>b.onclick=async()=>{ if(confirm("删除这个令牌？那台电脑会无法再上报。")){ try{ await api("/api/admin/tokens/delete",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({token:b.dataset.deltok})}); renderMgmt(); }catch(e){} } });
+}
+function copy(text,btn){ navigator.clipboard.writeText(text).then(()=>{ const o=btn.textContent; btn.textContent="已复制"; btn.classList.add("done"); setTimeout(()=>{btn.textContent=o;btn.classList.remove("done");},1200); }).catch(()=>{}); }
+
+// ===== 启动 =====
+(async function init(){
+  if(!token){ setView("auth"); $("tokin").focus(); return; }
+  // 有存量令牌：先验证，通过直接进主界面，不闪
+  try{
+    const r=await fetch(apiUrl("/api/nodes/summary"),{cache:"no-store",headers:{"X-Token":token}});
+    if(r.status===401){ sessionExpired(); return; }
+    await r.json();
+    setView("dash"); startPoll();
+  }catch(e){ setView("dash"); startPoll(); } // 网络抖动也进主界面，tick 会自恢复
+})();
+</script>
+</body>
+</html>
