@@ -24,11 +24,13 @@ const READ_TIMEOUT: Duration = Duration::from_secs(4);
 /// countdowns) instead of a divergent projection.
 fn node_body(store: &Arc<Mutex<Store>>, id: &str, name: &str) -> serde_json::Value {
     let now = Instant::now();
-    let (tools, tasks, network) = {
+    let (tools, tasks, network, usage) = {
         let mut s = store.lock().unwrap();
         s.refresh_liveness();
         s.purge(now);
-        (s.tools_snapshot(), s.tasks_snapshot(now), s.network())
+        let usage = s.usage.snapshot();
+        s.usage.maybe_save(); // 节流落盘：这里是天然的低频节拍点（5s 一次推送）
+        (s.tools_snapshot(), s.tasks_snapshot(now), s.network(), usage)
     };
     serde_json::json!({
         "id": id,
@@ -36,6 +38,8 @@ fn node_body(store: &Arc<Mutex<Store>>, id: &str, name: &str) -> serde_json::Val
         "network": network,
         "tools": tools,
         "tasks": tasks,
+        // 日/月 token 用量：{day, month, tools:[{id, d, m}]}，屏幕下半屏用它
+        "usage": usage,
     })
 }
 

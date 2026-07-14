@@ -59,13 +59,21 @@ Adapter 上报用的 loopback API(`127.0.0.1:7799`)与本协议无关,始终仅�
         { "st": "RUN", "txt": "fix login bug", "sub": "editing server.rs", "ws": "aistatus", "min": 12, "tok": 52000 }
       ]
     }
-  ]
+  ],
+  "usage": {
+    "day": "2026-07-15",
+    "month": "2026-07",
+    "tools": [
+      { "id": "claude_code", "d": 1240000, "m": 38900000 },
+      { "id": "codex", "d": 470000, "m": 12000000 }
+    ]
+  }
 }
 ```
 
 | 字段 | 说明 |
 |---|---|
-| `rev` | 数据签名(8 位 hex)。**内容不变则 rev 不变**;硬件端用它判断"无变化 → 不刷屏"。计算只含稳定字段,不含 `min` / `tok` / `ts` / `use` |
+| `rev` | 数据签名(8 位 hex)。**内容不变则 rev 不变**;硬件端用它判断"无变化 → 不刷屏"。计算只含稳定字段,不含 `min` / `tok` / `ts` / `use` / `usage` |
 | `ts` | 服务器 Unix 秒 |
 | `net` | 桌面端网络探测:`ok` / `flaky` / `down` |
 | `tools[].st` | 工具级状态,取其任务中优先级最高者:`ERR > WAIT > PAUSE > RUN > DONE`(与菜单栏一致);无任务时 `IDLE` |
@@ -77,6 +85,13 @@ Adapter 上报用的 loopback API(`127.0.0.1:7799`)与本协议无关,始终仅�
 | `tasks[].ws` | 工作区名,≤ 16 字符 |
 | `tasks[].min` | 已运行分钟数 |
 | `tasks[].tok` | token 消耗量,可能缺省 |
+| `usage` | token 用量台账,按**自然日 / 自然月**累计(本地时区,跨天/跨月自动归零),落盘在 `usage.json`,重启不丢 |
+| `usage.tools[].d` / `.m` | 该工具今日 / 本月累计 token。**报不出 token 的工具不会出现在这个数组里**(如 Cursor:会话存在 SQLite,拿不到数),硬件端应显示 `—` 而不是 0 |
+
+各家 adapter 报的都是「这个**会话**累计用了多少」(Claude Code = transcript 里 input+output+cache 求和;Codex = rollout 的
+`token_count.info.total_token_usage.total_tokens`),同一会话内会反复上报且越来越大。桌面端按 `(工具, 会话)` 记水位线、
+只把增量折进日/月的桶,所以不会重复计数。**新 AI 接入不用改这套**:adapter 事件里带上 `tokens` + `session_id` 即可自动入账。
+头一次见到某个会话时只立水位、不计数——否则装上工具那一刻,一个已经烧了几千万 token 的历史会话会一股脑记到今天。
 
 状态映射(内部 → 设备):`running→RUN`,`waiting→WAIT`,`paused→PAUSE`,`error→ERR`,`done_event→DONE`,未知→`WAIT`。
 

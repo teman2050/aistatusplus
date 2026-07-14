@@ -231,11 +231,12 @@ fn rev_of(canon: &str) -> String {
 
 pub fn build_summary(store: &Arc<Mutex<Store>>) -> serde_json::Value {
     let now = Instant::now();
-    let (tools, tasks, network) = {
+    let (tools, tasks, network, usage) = {
         let mut s = store.lock().unwrap();
         s.refresh_liveness();
         s.purge(now);
-        (s.tools_snapshot(), s.tasks_snapshot(now), s.network())
+        let usage = s.usage.snapshot();
+        (s.tools_snapshot(), s.tasks_snapshot(now), s.network(), usage)
     };
 
     let mut tools_out = Vec::new();
@@ -293,6 +294,8 @@ pub fn build_summary(store: &Arc<Mutex<Store>>) -> serde_json::Value {
         "rev": rev_of(&canon),
         "net": network,
         "tools": tools_out,
+        // 日/月 token 用量：{day, month, tools:[{id, d, m}]}
+        "usage": usage,
     })
 }
 

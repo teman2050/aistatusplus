@@ -10,6 +10,7 @@ mod net;
 mod relay_client;
 mod server;
 mod store;
+mod usage;
 mod watcher;
 
 /// Entry point for `--hook <tool>` (the binary doubling as the hook/notify command for
@@ -375,6 +376,8 @@ pub fn run() {
             // load config (from the app config directory)
             let dir = app.path().app_config_dir().unwrap_or_default();
             let config = config::load(&dir);
+            // token 日/月账本（usage.json）：重启不能归零，所以启动时先从盘上载入
+            store.lock().unwrap().attach_usage(&dir);
             let cfg = Arc::new(Mutex::new(config.clone()));
             app.manage(ConfigState(cfg.clone()));
             app.manage(StoreState(store.clone()));

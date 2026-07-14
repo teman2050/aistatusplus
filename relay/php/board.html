@@ -113,6 +113,41 @@
   .authcard .msg{margin-top:12px;min-height:18px;font-size:13px;font-weight:600}
   .authcard .msg.err{color:var(--red)}
   .empty{color:var(--dim);text-align:center;padding:30px}
+
+  /* ---------- token 用量 ---------- */
+  .usage{background:var(--card);border:1px solid var(--hair);border-radius:12px;padding:16px;margin-bottom:12px}
+  .usage .top{display:flex;align-items:baseline;gap:10px;margin-bottom:2px}
+  .usage h3{margin:0;font-size:14px;font-weight:650}
+  .usage .sum{color:var(--dim2);font-size:12px}
+  .usage .rng{margin-left:auto;display:flex;gap:4px}
+  .usage .rng button{background:none;border:1px solid var(--hair);color:var(--dim2);border-radius:7px;padding:3px 9px;font-size:12px;cursor:pointer}
+  .usage .rng button.on{color:var(--fg);border-color:var(--hair2);background:var(--card2)}
+  .chartbox{position:relative;margin:10px 0 4px}
+  .chartbox svg{display:block;width:100%;height:auto;overflow:visible}
+  .gridline{stroke:var(--hair);stroke-width:1}
+  .axistx{fill:var(--dim2);font-size:10px}
+  .uline{fill:none;stroke-width:2;stroke-linejoin:round;stroke-linecap:round}
+  .uarea{stroke:none;opacity:.10}
+  .guide{stroke:var(--hair2);stroke-width:1;stroke-dasharray:3 3}
+  .tip{position:absolute;pointer-events:none;background:var(--card2);border:1px solid var(--hair2);border-radius:9px;padding:8px 10px;font-size:12px;min-width:150px;box-shadow:0 6px 20px rgba(0,0,0,.45);z-index:3}
+  .tip .d{color:var(--dim2);margin-bottom:5px}
+  .tip .r{display:flex;align-items:center;gap:6px;margin-top:3px}
+  .tip .r .k{width:8px;height:8px;border-radius:2px;flex:none}
+  .tip .r .n{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .tip .r .v{color:var(--fg);font-weight:600;font-variant-numeric:tabular-nums}
+  .tip .src{margin:1px 0 3px 14px;color:var(--dim2);display:flex;align-items:center;gap:6px}
+  .tip .src .k{width:6px;height:6px;border-radius:50%;flex:none}
+  .tip .src .n{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .ulegend{border-top:1px solid var(--hair);padding-top:10px;margin-top:6px}
+  .ulg{display:flex;align-items:center;gap:8px;padding:5px 0}
+  .ulg .k{width:9px;height:9px;border-radius:3px;flex:none}
+  .ulg .n{font-weight:600;min-width:92px}
+  .ulg .bar{flex:1;height:7px;border-radius:4px;background:var(--card2);overflow:hidden;display:flex}
+  .ulg .bar i{display:block;height:100%}
+  .ulg .v{color:var(--dim);font-variant-numeric:tabular-nums;min-width:52px;text-align:right}
+  .ulg .srcs{margin:0 0 6px 17px;color:var(--dim2);font-size:11px;display:flex;flex-wrap:wrap;gap:10px}
+  .ulg .srcs span{display:inline-flex;align-items:center;gap:5px}
+  .ulg .srcs i{width:6px;height:6px;border-radius:50%;display:inline-block}
 </style>
 </head>
 <body>
@@ -122,12 +157,14 @@
       <h1>AIStatus+</h1>
       <span class="conn" id="conn">连接中…</span>
       <span class="sp"></span>
+      <button class="hbtn" id="usagebtn">用量</button>
       <button class="hbtn" id="manage">管理</button>
       <button class="hbtn" id="mode">折叠</button>
       <button class="hbtn" id="logout">退出</button>
     </header>
     <div class="wrap">
       <div class="mgmt" id="mgmt" hidden></div>
+      <div class="usage" id="usage" hidden></div>
       <div id="list"></div>
     </div>
   </div>
@@ -263,6 +300,123 @@ async function renderMgmt(){
   $("mgmt").querySelectorAll("[data-deltok]").forEach(b=>b.onclick=async()=>{ if(confirm("删除这个令牌？那台电脑会无法再上报。")){ try{ await api("/api/admin/tokens/delete",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({token:b.dataset.deltok})}); renderMgmt(); }catch(e){} } });
 }
 function copy(text,btn){ navigator.clipboard.writeText(text).then(()=>{ const o=btn.textContent; btn.textContent="已复制"; btn.classList.add("done"); setTimeout(()=>{btn.textContent=o;btn.classList.remove("done");},1200); }).catch(()=>{}); }
+
+// ===== token 用量折线 =====
+// 每个 AI 一条线（跨电脑合并，用 AI 自己的品牌色）；线里各台电脑的来源用节点色区分：
+// 图例下方一条堆叠条 = 这段时间的来源占比，悬停某天 = 当天每个 AI 的各电脑拆分。
+let usageOn=false, usageDays=30, usageData=null;
+// 节点色：与状态色（绿/黄/红）拉开距离，免得看着像状态
+const NODE_COLORS=["#4aa3ff","#2ee27f","#ffc94d","#9a7cff","#ff8fab","#4dd6c8"];
+const nodeColor=(id,i)=>NODE_COLORS[i%NODE_COLORS.length];
+function niceMax(v){ if(v<=0)return 1; const p=Math.pow(10,Math.floor(Math.log10(v))); const n=v/p; const s=n<=1?1:n<=2?2:n<=5?5:10; return s*p; }
+function shortDay(d){ const p=String(d).split("-"); return p.length===3?(+p[1])+"/"+(+p[2]):d; }
+
+$("usagebtn").onclick=async()=>{
+  usageOn=!usageOn;
+  $("usage").hidden=!usageOn;
+  $("usagebtn").textContent=usageOn?"隐藏用量":"用量";
+  if(usageOn) await loadUsage();
+};
+async function loadUsage(){
+  $("usage").innerHTML=`<div class="top"><h3>token 用量</h3></div><div class="empty">加载中…</div>`;
+  try{
+    const r=await api("/api/usage/series?days="+usageDays);
+    usageData=await r.json();
+    renderUsage();
+  }catch(e){
+    if(e.message!=="401") $("usage").innerHTML=`<div class="top"><h3>token 用量</h3></div><div class="empty">读取失败</div>`;
+  }
+}
+function renderUsage(){
+  const u=usageData; if(!u||!u.ok) return;
+  const days=u.days||[], tools=u.tools||[], totals=u.totals||[];
+  const rng=[7,30,90].map(d=>`<button data-d="${d}" class="${d===usageDays?"on":""}">${d}天</button>`).join("");
+  const head=`<div class="top"><h3>token 用量</h3><span class="sum">${usageDays}天共 ${formatTokens(u.sum||0)}</span><span class="rng">${rng}</span></div>`;
+
+  if(!tools.length || !(u.sum>0)){
+    $("usage").innerHTML=head+`<div class="empty">还没有用量数据。<br/>台账从桌面端升级后开始记，图会一天天长出来。</div>`;
+    bindRange(); return;
+  }
+
+  // 所有电脑（跨 AI 汇总一份，颜色全局一致）
+  const nodeIds=[]; tools.forEach(t=>(t.sources||[]).forEach(s=>{ if(!nodeIds.includes(s.node)) nodeIds.push(s.node); }));
+  const nodeName={}, nodeCol={};
+  tools.forEach(t=>(t.sources||[]).forEach(s=>{ nodeName[s.node]=s.name||s.node; }));
+  nodeIds.forEach((id,i)=>{ nodeCol[id]=nodeColor(id,i); });
+
+  // ---- SVG 折线 ----
+  const W=600,H=190,L=44,R=8,TP=10,BT=28;   // 内边距
+  const x0=L, x1=W-R, y0=TP, y1=H-BT;
+  const n=days.length;
+  const px=i=> n<=1 ? (x0+x1)/2 : x0+(x1-x0)*i/(n-1);
+  const ymax=niceMax(Math.max(...totals,1));
+  const py=v=> y1-(y1-y0)*(v/ymax);
+  let g="";
+  for(let k=0;k<=2;k++){ const v=ymax*k/2, y=py(v);
+    g+=`<line class="gridline" x1="${x0}" y1="${y}" x2="${x1}" y2="${y}"/><text class="axistx" x="${x0-6}" y="${y+3}" text-anchor="end">${formatTokens(v)||0}</text>`;
+  }
+  const step=Math.max(1,Math.ceil(n/6));
+  let xt=""; for(let i=0;i<n;i+=step) xt+=`<text class="axistx" x="${px(i)}" y="${y1+14}" text-anchor="middle">${shortDay(days[i])}</text>`;
+
+  const paths=tools.map(t=>{
+    const c=toolAccent(t.id);
+    const pts=(t.points||[]).map((v,i)=>`${px(i)},${py(v)}`).join(" ");
+    const area=`M ${px(0)},${y1} L ${(t.points||[]).map((v,i)=>`${px(i)},${py(v)}`).join(" L ")} L ${px(n-1)},${y1} Z`;
+    return `<path class="uarea" d="${area}" fill="${c}"/><polyline class="uline" points="${pts}" stroke="${c}"/>`;
+  }).join("");
+
+  const svg=`<div class="chartbox" id="cbox">
+    <svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" id="csvg">
+      ${g}${xt}${paths}
+      <line class="guide" id="cguide" x1="0" y1="${y0}" x2="0" y2="${y1}" style="display:none"/>
+    </svg><div class="tip" id="ctip" style="display:none"></div></div>`;
+
+  // ---- 图例：每个 AI 一行，条里按电脑堆叠（这就是"线上的来源"）----
+  const legend=tools.map(t=>{
+    const c=toolAccent(t.id), tot=t.total||0;
+    const segs=(t.sources||[]).map(s=>({id:s.node,v:(s.points||[]).reduce((a,b)=>a+b,0)}))
+      .filter(s=>s.v>0).sort((a,b)=>b.v-a.v);
+    const bar=segs.map(s=>`<i style="width:${tot?(100*s.v/tot):0}%;background:${nodeCol[s.id]}" title="${esc(nodeName[s.id])} ${formatTokens(s.v)}"></i>`).join("");
+    const srcs=segs.length>1?`<div class="srcs">${segs.map(s=>`<span><i style="background:${nodeCol[s.id]}"></i>${esc(nodeName[s.id])} ${formatTokens(s.v)}</span>`).join("")}</div>`:"";
+    return `<div class="ulg"><span class="k" style="background:${c}"></span><span class="n">${esc(t.name||t.id)}</span>
+      <span class="bar">${bar}</span><span class="v">${formatTokens(tot)}</span></div>${srcs}`;
+  }).join("");
+
+  $("usage").innerHTML=head+svg+`<div class="ulegend">${legend}</div>`;
+  bindRange();
+  bindHover({days,tools,totals,px,n,y0,y1,W,nodeName,nodeCol});
+}
+function bindRange(){
+  $("usage").querySelectorAll("[data-d]").forEach(b=>b.onclick=()=>{ usageDays=+b.dataset.d; loadUsage(); });
+}
+function bindHover(ctx){
+  const box=$("cbox"), svg=$("csvg"), tip=$("ctip"), guide=$("cguide");
+  if(!box||!svg) return;
+  box.onmouseleave=()=>{ tip.style.display="none"; guide.style.display="none"; };
+  box.onmousemove=e=>{
+    const r=box.getBoundingClientRect();
+    const vx=(e.clientX-r.left)/r.width*ctx.W;                    // 像素 → viewBox 坐标
+    let i=0,best=1e9;
+    for(let k=0;k<ctx.n;k++){ const d=Math.abs(ctx.px(k)-vx); if(d<best){best=d;i=k;} }
+    const gx=ctx.px(i);
+    guide.setAttribute("x1",gx); guide.setAttribute("x2",gx); guide.style.display="";
+    const rows=ctx.tools.map(t=>{
+      const v=(t.points||[])[i]||0; if(!v) return "";
+      const srcs=(t.sources||[]).map(s=>({id:s.node,v:(s.points||[])[i]||0})).filter(s=>s.v>0).sort((a,b)=>b.v-a.v);
+      // 只有一台电脑在贡献时就不必再拆了
+      const sub=srcs.length>1?srcs.map(s=>`<div class="src"><i class="k" style="background:${ctx.nodeCol[s.id]}"></i><span class="n">${esc(ctx.nodeName[s.id])}</span><span>${formatTokens(s.v)}</span></div>`).join(""):"";
+      return `<div class="r"><i class="k" style="background:${toolAccent(t.id)}"></i><span class="n">${esc(t.name||t.id)}</span><span class="v">${formatTokens(v)}</span></div>${sub}`;
+    }).join("");
+    const tot=ctx.totals[i]||0;
+    tip.innerHTML=`<div class="d">${esc(ctx.days[i])} · 共 ${formatTokens(tot)||0}</div>`+(rows||`<div class="d">没有用量</div>`);
+    tip.style.display="";
+    // 贴着游标放，靠右时翻到左边免得溢出卡片
+    const leftPx=gx/ctx.W*r.width;
+    const w=tip.offsetWidth||160;
+    tip.style.left=Math.max(0,Math.min(r.width-w, leftPx+12))+"px";
+    tip.style.top="6px";
+  };
+}
 
 // ===== 启动 =====
 (async function init(){

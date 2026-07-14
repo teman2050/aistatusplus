@@ -4,9 +4,11 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 const POLL_SECS: u64 = 2;
+/// token 累计扫描的间隔（比状态轮询慢：要读每个活跃 rollout 的 tail）。
+const TOKEN_SCAN_INTERVAL: Duration = Duration::from_secs(10);
 // consider a rollout active if written in the last ~30 min: when a turn thinks for a long time or
 // runs long commands without writing logs, keep it "running" as long as the tail is still
 // task_started (not complete), to avoid false-completion flicker.
@@ -323,6 +325,55 @@ fn parse_rate_limits(tail: &[String]) -> Option<QuotaUsage> {
     None
 }
 
+/// 取 tail 里最后一条 `token_count` 的 `info.total_token_usage.total_tokens`。
+/// 这是**该会话到目前为止的累计值**（不是单次请求），会话内会反复出现且越来越大 ——
+/// 折算成增量是 usage 账本的事，这里只负责把最新的累计值读出来。
+fn parse_total_tokens(tail: &[String]) -> Option<u64> {
+    for line in tail.iter().rev() {
+        if !line.contains("\"total_token_usage\"") {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        let total = v
+            .get("payload")
+            .and_then(|p| p.get("info"))
+            .or_else(|| v.get("info"))
+            .and_then(|i| i.get("total_token_usage"))
+            .and_then(|u| u.get("total_tokens"))
+            .and_then(|x| x.as_u64());
+        if let Some(t) = total {
+            return Some(t);
+        }
+    }
+    None
+}
+
+/// 近期活跃的每个 rollout 的会话累计 token。key = rollout 路径（一个会话一个文件，天然是会话 id）。
+/// 不看 turn 是否还在跑：一轮结束后最后那条 token_count 也得收进来。
+fn scan_session_tokens(base: &PathBuf) -> Vec<(String, u64)> {
+    let mut out = Vec::new();
+    for day in recent_day_dirs(base) {
+        let Ok(rd) = fs::read_dir(&day) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+                continue;
+            }
+            if !recently_modified(&path, ACTIVE_WINDOW) {
+                continue;
+            }
+            if let Some(total) = parse_total_tokens(&read_tail(&path)) {
+                out.push((path.to_string_lossy().to_string(), total));
+            }
+        }
+    }
+    out
+}
+
 /// Read the newest rollout file's tail and parse its latest rate-limit usage.
 /// The quota is account-wide, so the most recent reading is the current one.
 fn latest_rate_limits(base: &PathBuf) -> Option<QuotaUsage> {
@@ -354,6 +405,8 @@ pub fn start(store: Arc<Mutex<Store>>) {
         let mut prev: HashMap<String, &'static str> = HashMap::new();
         // whether the Codex tool row is currently shown (driven by rollout recency, not by process)
         let mut present = false;
+        // 减去一个间隔，第一轮就扫一次 token
+        let mut last_token_scan = Instant::now() - TOKEN_SCAN_INTERVAL;
         loop {
             let active = scan_active(&base);
             let recent = any_rollout_recent(&base, ACTIVE_WINDOW);
@@ -390,6 +443,18 @@ pub fn start(store: Arc<Mutex<Store>>) {
             if recent {
                 if let Some(usage) = latest_rate_limits(&base) {
                     store.lock().unwrap().set_quota_usage("codex", Some(usage));
+                }
+            }
+            // 会话累计 token → 日/月账本。比状态扫描慢一档：用量不需要 2s 的新鲜度，
+            // 而这一趟要把每个活跃 rollout 的 tail 都读一遍，没必要每轮都做。
+            if recent && last_token_scan.elapsed() >= TOKEN_SCAN_INTERVAL {
+                last_token_scan = Instant::now();
+                let totals = scan_session_tokens(&base);
+                if !totals.is_empty() {
+                    let mut s = store.lock().unwrap();
+                    for (session, total) in totals {
+                        s.record_tokens("codex", &session, total);
+                    }
                 }
             }
             present = recent;
@@ -521,6 +586,45 @@ mod tests {
         assert_eq!(workspace_from_cwd("/a/b/SizeKit"), "SizeKit");
         assert_eq!(workspace_from_cwd(r"C:\Users\Admin\proj\LifeAdminPet\"), "LifeAdminPet");
         assert_eq!(workspace_from_cwd(""), "Codex");
+    }
+
+    /// 真实 rollout 里抓来的一整行（~/.codex/sessions/2026/07/14/rollout-*.jsonl），一字未改。
+    const REAL_TOKEN_COUNT: &str = r#"{"timestamp":"2026-07-14T08:12:33.005Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":47374553,"cached_input_tokens":45582336,"output_tokens":70226,"reasoning_output_tokens":23958,"total_tokens":47444779},"last_token_usage":{"input_tokens":173886,"cached_input_tokens":170752,"output_tokens":338,"reasoning_output_tokens":68,"total_tokens":174224},"model_context_window":258400},"rate_limits":{"limit_id":"codex","limit_name":null,"primary":{"used_percent":78.0,"window_minutes":10080,"resets_at":1784518622},"secondary":null,"credits":null,"individual_limit":null,"plan_type":"plus","rate_limit_reached_type":null}}}"#;
+
+    #[test]
+    fn parse_total_tokens_reads_the_session_total_from_a_real_rollout_line() {
+        // 会话累计，不是 last_token_usage 的单次 174224
+        assert_eq!(
+            parse_total_tokens(&[REAL_TOKEN_COUNT.to_string()]),
+            Some(47_444_779)
+        );
+    }
+
+    #[test]
+    fn parse_total_tokens_takes_the_latest_line() {
+        let lines = vec![
+            r#"{"payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":100}}}}"#.to_string(),
+            r#"{"payload":{"type":"turn_complete"}}"#.to_string(),
+            r#"{"payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":900}}}}"#.to_string(),
+        ];
+        assert_eq!(parse_total_tokens(&lines), Some(900));
+    }
+
+    #[test]
+    fn parse_total_tokens_none_when_absent_and_skips_junk() {
+        let lines = vec![
+            "not json at all".to_string(),
+            r#"{"payload":{"type":"turn_complete"}}"#.to_string(),
+        ];
+        assert_eq!(parse_total_tokens(&lines), None);
+    }
+
+    /// secondary=null（Codex 现在只剩周限额，5h 那档没了）不能把解析搞崩。
+    #[test]
+    fn parse_rate_limits_tolerates_a_null_window() {
+        let u = parse_rate_limits(&[REAL_TOKEN_COUNT.to_string()]).unwrap();
+        assert_eq!(u.h5_used, 78.0);
+        assert_eq!(u.week_used, 0.0); // secondary=null -> 0，不 panic
     }
 
     #[test]

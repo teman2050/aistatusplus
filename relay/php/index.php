@@ -83,6 +83,85 @@ function update_json(string $file, callable $fn): bool {
     return true;
 }
 
+// ================= token 用量台账 =================
+// 按月分片：data/usage-YYYY-MM.json，形如
+//   { "2026-07-15": { "<node_id>": { "claude_code": 1240000, "codex": 470000 } } }
+// 数据量极小（6 台 × 6 个 AI × 31 天 ≈ 1100 个数字/月），不需要数据库。
+//
+// 写入规则是【取最大值】，不是累加 —— 节点报的 d 是「今天到目前为止累计」，一个只增不减、
+// 本地午夜归零的计数器。累加的话，中转重启 / 节点重发 / 报文乱序 任何一种都会让当天翻倍；
+// 取 max 是幂等的，怎么重放都不会错。（桌面端那边反过来：它拿到的是会话累计值，必须算增量。）
+
+/// 月份/日期直接拼进文件名 —— 必须严格校验，否则 "../../x" 就是路径穿越。
+function usage_valid_month(string $m): bool { return (bool)preg_match('/^\d{4}-\d{2}$/', $m); }
+function usage_valid_day(string $d): bool { return (bool)preg_match('/^\d{4}-\d{2}-\d{2}$/', $d); }
+function usage_valid_id(string $s): bool { return (bool)preg_match('/^[A-Za-z0-9_.\-]{1,64}$/', $s); }
+function usage_file(string $dir, string $month): string { return $dir . '/usage-' . $month . '.json'; }
+
+/// 把一次上报的 usage 折进台账。返回 false 表示载荷没有可用的 usage（老版本桌面端）。
+function usage_fold(string $dir, string $nodeId, array $body): bool {
+    $u = $body['usage'] ?? null;
+    if (!is_array($u)) return false;
+    $day = (string)($u['day'] ?? '');
+    $month = (string)($u['month'] ?? '');
+    $tools = $u['tools'] ?? null;
+    if (!usage_valid_day($day) || !usage_valid_month($month) || !is_array($tools)) return false;
+    // 日期必须落在它自己声明的月份里，别让人拿 day 往别的月份的文件里塞数
+    if (strpos($day, $month) !== 0) return false;
+
+    $incoming = [];
+    foreach ($tools as $t) {
+        if (!is_array($t)) continue;
+        $id = (string)($t['id'] ?? '');
+        if (!usage_valid_id($id)) continue;
+        $d = (int)($t['d'] ?? 0);
+        if ($d > 0) $incoming[$id] = $d;
+    }
+    if (!$incoming) return false;
+
+    // 先读一眼：没有任何值会变大就不写盘（每台每 5s 上报一次，别把磁盘当打字机）。
+    // 就算这里和并发写撞车丢了一次更新也无所谓 —— max 语义下，5 秒后的下一次上报会自愈。
+    $file = usage_file($dir, $month);
+    $cur = load_json($file);
+    $need = false;
+    foreach ($incoming as $id => $d) {
+        if ((int)($cur[$day][$nodeId][$id] ?? 0) < $d) { $need = true; break; }
+    }
+    if (!$need) return true;
+
+    update_json($file, function (array $led) use ($day, $nodeId, $incoming): array {
+        foreach ($incoming as $id => $d) {
+            $prev = (int)($led[$day][$nodeId][$id] ?? 0);
+            if ($d > $prev) $led[$day][$nodeId][$id] = $d;   // 取最大值，只增不减
+        }
+        return $led;
+    });
+    return true;
+}
+
+/// 记住 id → 显示名（节点下线、令牌删除之后，历史曲线的图例还得叫得出名字）。
+function usage_names(string $dir, string $nodeId, array $body): void {
+    $file = $dir . '/usage-names.json';
+    $cur = load_json($file);
+    $nodeName = (string)($body['name'] ?? '');
+    $want = [];
+    if ($nodeName !== '' && ($cur['nodes'][$nodeId] ?? '') !== $nodeName) $want['nodes'][$nodeId] = $nodeName;
+    foreach (($body['tools'] ?? []) as $t) {
+        if (!is_array($t)) continue;
+        $id = (string)($t['tool_id'] ?? '');
+        $nm = (string)($t['tool_name'] ?? '');
+        if ($id === '' || $nm === '' || !usage_valid_id($id)) continue;
+        if (($cur['tools'][$id] ?? '') !== $nm) $want['tools'][$id] = $nm;
+    }
+    if (!$want) return;   // 没变就不写
+    update_json($file, function (array $m) use ($want): array {
+        foreach ($want as $kind => $pairs) {
+            foreach ($pairs as $k => $v) $m[$kind][$k] = $v;
+        }
+        return $m;
+    });
+}
+
 $token = req_token();
 
 // ---- 看板首页 ----
@@ -120,7 +199,88 @@ if ($method === 'POST' && $path === '/api/node/report') {
             return $tk;
         });
     }
+    // token 用量入台账（老版本桌面端不带 usage，静默跳过）
+    usage_fold($dataDir, $id, $body);
+    usage_names($dataDir, $id, $body);
     out(200, ['ok' => true, 'id' => $id]);
+}
+
+// ---- token 用量日序列（校验 access）----
+// GET /api/usage/series?days=30
+// 返回：按 AI 合并所有电脑的日序列（画折线），外加每个 AI 的各电脑来源拆分（同一条线上区分来源）。
+if ($method === 'GET' && $path === '/api/usage/series') {
+    if (!access_ok($cfg, $token)) out(401, ['ok' => false, 'error' => 'unauthorized']);
+    $days = (int)($_GET['days'] ?? 30);
+    if ($days < 1) $days = 1;
+    if ($days > 366) $days = 366;
+
+    // 要看的日期窗口（服务器本地时区），顺带收集涉及哪几个月的分片
+    $dates = [];
+    $months = [];
+    for ($i = $days - 1; $i >= 0; $i--) {
+        $d = date('Y-m-d', $now - $i * 86400);
+        $dates[] = $d;
+        $months[substr($d, 0, 7)] = true;
+    }
+    $ledger = [];
+    foreach (array_keys($months) as $m) {
+        if (!usage_valid_month($m)) continue;
+        foreach (load_json(usage_file($dataDir, $m)) as $day => $byNode) {
+            if (is_array($byNode)) $ledger[$day] = $byNode;
+        }
+    }
+
+    // tool -> node -> day -> tokens
+    $series = [];
+    $nodeIds = [];
+    foreach ($dates as $di => $day) {
+        foreach (($ledger[$day] ?? []) as $nodeId => $tools) {
+            if (!is_array($tools)) continue;
+            $nodeIds[$nodeId] = true;
+            foreach ($tools as $toolId => $v) {
+                $series[$toolId][$nodeId][$di] = (int)$v;
+            }
+        }
+    }
+    $names = load_json($dataDir . '/usage-names.json');
+
+    $toolsOut = [];
+    foreach ($series as $toolId => $byNode) {
+        // 跨电脑合并 = 这个 AI 的主折线
+        $merged = array_fill(0, count($dates), 0);
+        $srcOut = [];
+        foreach ($byNode as $nodeId => $pts) {
+            $line = array_fill(0, count($dates), 0);
+            foreach ($pts as $di => $v) { $line[$di] = $v; $merged[$di] += $v; }
+            $srcOut[] = [
+                'node' => $nodeId,
+                'name' => (string)($names['nodes'][$nodeId] ?? $nodeId),
+                'points' => $line,
+            ];
+        }
+        $toolsOut[] = [
+            'id' => $toolId,
+            'name' => (string)($names['tools'][$toolId] ?? $toolId),
+            'points' => $merged,              // 折线：所有电脑合并
+            'total' => array_sum($merged),
+            'sources' => $srcOut,             // 来源拆分：这条线里各电脑各贡献了多少
+        ];
+    }
+    // 用量大的排前面
+    usort($toolsOut, fn($a, $b) => $b['total'] <=> $a['total']);
+
+    $totals = array_fill(0, count($dates), 0);
+    foreach ($toolsOut as $t) {
+        foreach ($t['points'] as $i => $v) $totals[$i] += $v;
+    }
+    out(200, [
+        'ok' => true,
+        'v' => $V,
+        'days' => $dates,
+        'tools' => $toolsOut,
+        'totals' => $totals,
+        'sum' => array_sum($totals),
+    ]);
 }
 
 // ---- 聚合读取（校验 access）----

@@ -1,3 +1,4 @@
+use crate::usage::Usage;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -314,6 +315,8 @@ pub struct Store {
     network: &'static str, // ok / flaky / down, updated by the net probe thread
     last_limit_scan: Instant,
     quota_usage: HashMap<String, QuotaUsage>, // tool_id -> live window usage (Codex)
+    /// 日/月 token 累计。默认纯内存（测试用）；attach_usage 之后才从盘上载入并落盘。
+    pub usage: Usage,
 }
 
 impl Store {
@@ -326,7 +329,18 @@ impl Store {
             // subtract one interval so the first call scans immediately
             last_limit_scan: Instant::now() - LIMIT_SCAN_INTERVAL,
             quota_usage: HashMap::new(),
+            usage: Usage::default(),
         }
+    }
+
+    /// 挂上持久化的用量账本（启动时调用一次，dir = 应用配置目录）。
+    pub fn attach_usage(&mut self, dir: &std::path::Path) {
+        self.usage = Usage::load(dir);
+    }
+
+    /// 记一个工具某会话的累计 token（Codex rollout 走这条；hook 事件走 apply）。
+    pub fn record_tokens(&mut self, tool_id: &str, session: &str, session_total: u64) {
+        self.usage.record(tool_id, session, session_total);
     }
 
     /// Record a tool's live rate-limit usage (called by the Codex rollout watcher). None clears it.
@@ -359,6 +373,14 @@ impl Store {
 
     pub fn apply(&mut self, ev: IncomingEvent) {
         let ts = ev.timestamp.clone().unwrap_or_default();
+        // 任何带 tokens 的事件都进日/月累计。adapter 报的是「这个会话累计用了多少」，
+        // usage 内部按会话记水位、只折算增量，所以同一会话反复上报不会重复计数。
+        if let (Some(total), Some(sid)) = (
+            ev.tokens,
+            ev.session_id.as_deref().or(ev.task_id.as_deref()),
+        ) {
+            self.usage.record(&ev.tool_id, sid, total);
+        }
         match ev.event_type.as_str() {
             "tool_connected" => {
                 self.ensure_tool(&ev.tool_id, &ts);
