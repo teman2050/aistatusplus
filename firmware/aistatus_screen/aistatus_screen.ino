@@ -58,8 +58,12 @@ LGFX lcd;
 #define KEY4 7
 bool k1L=HIGH,k2L=HIGH,k3L=HIGH,k4L=HIGH; unsigned long lastKey=0; const unsigned long DEBOUNCE=120;
 
-// ===== 颜色（近黑底 + 灰阶层次；鲜艳色只留给状态点）=====
+// ===== 颜色（对齐桌面端 styles.css：近黑底 + 灰阶文字层次）=====
 uint16_t C_BG,C_FG,C_DIM,C_DIM2,C_HAIR,C_DEVBG,C_GREEN,C_YELLOW,C_RED;
+uint16_t C_ACC_CLA,C_ACC_COD,C_ACC_CUR,C_ACC_DEF;   // 各 AI 品牌强调色（工具左侧色轨）
+uint16_t accentFor(const String& tid){
+  if(tid=="claude_code")return C_ACC_CLA; if(tid=="codex")return C_ACC_COD; if(tid=="cursor")return C_ACC_CUR; return C_ACC_DEF;
+}
 
 // 状态 → 颜色 / 点形（1=实心点 需要注意，2=空心环 安静）
 // running 是黄的、绿环只在闲置出现，所以扫一眼「有没有绿」就知道有没有事。
@@ -88,7 +92,7 @@ int stPriority(const String& vs){ // 越小越优先（error 最优先）
 #define MAX_TOOLS 6
 #define MAX_TASKS 6
 struct Task { String vs, ws, txt; long sec; long long tok; };
-struct Tool { String name, quota; Task tasks[MAX_TASKS]; int taskCount; };
+struct Tool { String name, quota; uint16_t accent; Task tasks[MAX_TASKS]; int taskCount; };
 struct Node { String name; bool online; String net; Tool tools[MAX_TOOLS]; int toolCount; };
 Node g_nodes[MAX_NODES]; int g_nodeCount=0;
 
@@ -155,10 +159,10 @@ long quotaRemainMin(const String& reset,int& th,int& tmn){
 // ===== 渲染项（扁平列表）=====
 enum { K_DEV, K_TOOL, K_TASK, K_IDLE, K_QUOTA, K_COMPACT, K_NET, K_GAP };
 #define MAX_ITEMS 140
-struct Item { uint8_t kind; String a,b,c; uint16_t color; uint8_t dot; bool online; };
+struct Item { uint8_t kind; String a,b,c; uint16_t color; uint16_t accent; uint8_t dot; bool online; };
 Item g_items[MAX_ITEMS]; int g_itemCount=0;
-void addItem(uint8_t k,const String&a,const String&b,const String&c,uint16_t col,bool on,uint8_t dot=0){
-  if(g_itemCount>=MAX_ITEMS)return; Item&it=g_items[g_itemCount++]; it.kind=k; it.a=a; it.b=b; it.c=c; it.color=col; it.dot=dot; it.online=on;
+void addItem(uint8_t k,const String&a,const String&b,const String&c,uint16_t col,bool on,uint8_t dot=0,uint16_t acc=0){
+  if(g_itemCount>=MAX_ITEMS)return; Item&it=g_items[g_itemCount++]; it.kind=k; it.a=a; it.b=b; it.c=c; it.color=col; it.accent=acc; it.dot=dot; it.online=on;
 }
 
 // 月用量能上到十亿级，所以要 b 这一档，且全程 long long（32 位 long 会溢出）
@@ -185,55 +189,62 @@ void buildItems(){
     else if(nd.net=="flaky") addItem(K_NET,"网络抖动","","",C_RED,true,1);
     for(int t=0;t<nd.toolCount;t++){
       Tool& tl=nd.tools[t];
+      uint16_t acc=tl.accent;            // 该 AI 的品牌色，贯穿它名下的每一行
       if(g_collapsed){
         String cnt = tl.taskCount>0 ? String(tl.taskCount)+" 任务" : String("");
         String ws=""; int bp=99; for(int k=0;k<tl.taskCount;k++){int p=stPriority(tl.tasks[k].vs); if(p<bp){bp=p; ws=tl.tasks[k].vs;}}
         if(!ws.length()) ws="idle";
-        addItem(K_COMPACT, tl.name, cnt, "", statusColor(ws), true, statusDot(ws));
+        addItem(K_COMPACT, tl.name, cnt, "", statusColor(ws), true, statusDot(ws), acc);
       } else if(tl.quota.length()>0){
         g_hasQuota=true;
         String rs=quotaReset(tl.quota);
         int th=0,tmn=0; long rem=quotaRemainMin(rs,th,tmn);
         if(rem<0){                       // 算不出倒计时：原样显示恢复时刻
-          addItem(K_QUOTA, tl.name, rs.length()?rs:String("配额耗尽"), "", C_RED, true, 1);
+          addItem(K_QUOTA, tl.name, rs.length()?rs:String("配额耗尽"), "", C_RED, true, 1, acc);
         } else if(rem==0){               // 倒计时走完：本地先转绿，中转随后会放掉 paused
-          addItem(K_QUOTA, tl.name, "配额已恢复", "", C_GREEN, true, 2);
+          addItem(K_QUOTA, tl.name, "配额已恢复", "", C_GREEN, true, 2, acc);
         } else {
           char b[40]; long h=rem/60, m=rem%60;
           if(h>0) snprintf(b,sizeof(b),"剩 %ldh%02ldm · %02d:%02d",h,m,th,tmn);
           else    snprintf(b,sizeof(b),"剩 %ldm · %02d:%02d",m,th,tmn);
-          addItem(K_QUOTA, tl.name, String(b), "", C_RED, true, 1);
+          addItem(K_QUOTA, tl.name, String(b), "", C_RED, true, 1, acc);
         }
       } else {
-        addItem(K_TOOL, tl.name, "", "", 0, true);
-        if(tl.taskCount==0){ addItem(K_IDLE, "", "空闲", "", C_GREEN, true, 2); }
-        else for(int k=0;k<tl.taskCount;k++){ Task& tk=tl.tasks[k]; addItem(K_TASK, tk.ws, tk.txt, fmtMeta(tk), statusColor(tk.vs), true, statusDot(tk.vs)); }
+        addItem(K_TOOL, tl.name, "", "", acc, true, 0, acc);
+        if(tl.taskCount==0){ addItem(K_IDLE, "", "空闲", "", C_GREEN, true, 2, acc); }
+        else for(int k=0;k<tl.taskCount;k++){ Task& tk=tl.tasks[k]; addItem(K_TASK, tk.ws, tk.txt, fmtMeta(tk), statusColor(tk.vs), true, statusDot(tk.vs), acc); }
       }
     }
   }
 }
 
 // ===== 布局 =====
-// 上半屏 = 任务进展（可滚，行高可变：设备之间是一条半高的空行）；下半屏 = token 用量（固定）。
+// 任务进展是主角；token 用量压在最下面，且【按实际行数收缩】—— 有几个 AI 报得出数就占几行，
+// 剩下的高度全给任务。没有底部按键提示。
 const int HEAD_H=34, LINE_H=22, GAP_H=12;
 const int BODY_TOP=HEAD_H;
-const int TOK_TOP=170;                 // 下半屏起点
-const int FOOT_Y=300;
-const int BODY_H=TOK_TOP-BODY_TOP;     // 上半屏 136px = 6 行
-const int TOK_ROWS=4;                  // 下半屏最多列 4 个 AI（按今日用量排序）
+const int TOK_ROW_H=20, TOK_MAX_ROWS=3;
+
+// 报不出 token 的 AI（Cursor：会话在 SQLite 里，拿不到）不占行 —— 一行永远显示 "-" 是纯占地方。
+int tokRows(){ int n=0; for(int i=0;i<g_useCount && n<TOK_MAX_ROWS;i++) if(g_use[i].known && g_use[i].d>0) n++; return n; }
+// 面板高度 = 分隔线 + 标题行 + 实际行数；一个都没有时只留标题（还没记到用量的头几天）
+int tokH(){ return 24 + tokRows()*TOK_ROW_H + 6; }
+int tokTop(){ return 320 - tokH(); }
+int bodyH(){ return tokTop() - BODY_TOP; }
+
 int rowH(uint8_t kind){ return kind==K_GAP ? GAP_H : LINE_H; }
 int g_scroll=0; String lastSig="", lastScreen="";
 
 // 最大滚动位置 = 从末尾往回塞、刚好还能装满一屏的那个起始项
-int maxScroll(){ int used=0,i=g_itemCount-1; for(; i>=0; i--){ int h=rowH(g_items[i].kind); if(used+h>BODY_H) break; used+=h; } int m=i+1; return m<0?0:m; }
+int maxScroll(){ int H=bodyH(); int used=0,i=g_itemCount-1; for(; i>=0; i--){ int h=rowH(g_items[i].kind); if(used+h>H) break; used+=h; } int m=i+1; return m<0?0:m; }
 
 // 状态点：实心 = 需要注意，空心环 = 安静
 void marker(int cx,int cy,uint16_t col,uint8_t d){
   if(d==1) lcd.fillCircle(cx,cy,4,col);
   else if(d==2){ lcd.drawCircle(cx,cy,5,col); lcd.drawCircle(cx,cy,4,col); }
 }
-// 工具块左侧的细导轨（中性灰，只用来分组，不抢眼）
-void rail(int y,int h){ lcd.drawFastVLine(8,y,h,C_HAIR); }
+// 工具左侧的品牌色轨：贯穿该 AI 名下每一行，一眼看出这几行属于谁
+void rail(int y,uint16_t acc){ if(acc) lcd.fillRect(3,y,3,LINE_H,acc); }
 
 String clockNow(){ if(!clockReady())return ""; time_t n=time(nullptr); struct tm lt; localtime_r(&n,&lt); char b[8]; snprintf(b,sizeof(b),"%02d:%02d",lt.tm_hour,lt.tm_min); return String(b); }
 
@@ -245,7 +256,6 @@ void drawHeader(){
   lcd.setCursor(240-8-textW(meta),9); lcd.print(meta);
   lcd.drawFastHLine(0,HEAD_H-1,240,C_HAIR);
 }
-void drawFooter(){ lcd.fillRect(0,FOOT_Y,240,320-FOOT_Y,C_BG); lcd.drawFastHLine(0,FOOT_Y,240,C_HAIR); lcd.setTextColor(C_DIM2,C_BG); lcd.setCursor(6,FOOT_Y+5); lcd.print("K1/K2 滚  K3 顶  K4 折叠/完整"); }
 
 void drawRow(const Item& it,int y){
   switch(it.kind){
@@ -254,69 +264,71 @@ void drawRow(const Item& it,int y){
     case K_DEV:{ lcd.fillRect(0,y,240,LINE_H,C_DEVBG);
       lcd.setTextColor(C_FG,C_DEVBG); lcd.setCursor(10,y+3); lcd.print(clipW(it.a,180));
       if(!it.online){ lcd.setTextColor(C_DIM2,C_DEVBG); lcd.setCursor(240-8-textW("离线"),y+3); lcd.print("离线"); } break; }
-    case K_NET:{ rail(y,LINE_H); marker(30,y+11,it.color,it.dot); lcd.setTextColor(C_DIM,C_BG); lcd.setCursor(44,y+3); lcd.print(it.a); break; }
-    case K_COMPACT:{ rail(y,LINE_H); marker(22,y+11,it.color,it.dot); lcd.setTextColor(C_FG,C_BG); lcd.setCursor(34,y+3); lcd.print(clipW(it.a,120));
+    case K_NET:{ marker(30,y+11,it.color,it.dot); lcd.setTextColor(C_DIM,C_BG); lcd.setCursor(44,y+3); lcd.print(it.a); break; }
+    case K_COMPACT:{ rail(y,it.accent); marker(22,y+11,it.color,it.dot); lcd.setTextColor(C_FG,C_BG); lcd.setCursor(34,y+3); lcd.print(clipW(it.a,120));
       lcd.setTextColor(C_DIM2,C_BG); lcd.setCursor(240-8-textW(it.b),y+3); lcd.print(it.b); break; }
-    // 工具名：分组标签，压暗；亮色留给下面的任务内容
-    case K_TOOL:{ rail(y,LINE_H); lcd.setTextColor(C_DIM,C_BG); lcd.setCursor(16,y+3); lcd.print(clipW(it.a,210)); break; }
+    // 工具名：品牌色轨 + 主文字色标题（靠色轨与缩进分组，不用底色也不用下划线）
+    case K_TOOL:{ rail(y,it.accent); lcd.setTextColor(C_FG,C_BG); lcd.setCursor(14,y+3); lcd.print(clipW(it.a,210)); break; }
     // 任务行：状态点 · workspace(暗) · 活动文本(亮) · 用时/tokens(暗，右对齐)
-    case K_TASK:{ rail(y,LINE_H); marker(34,y+11,it.color,it.dot);
+    case K_TASK:{ rail(y,it.accent); marker(34,y+11,it.color,it.dot);
       int x=46; String ws=clipW(it.a,64);
       if(ws.length()){ lcd.setTextColor(C_DIM2,C_BG); lcd.setCursor(x,y+3); lcd.print(ws); x+=textW(ws)+6; }
       int metaX=240; if(it.c.length()){ metaX=240-8-textW(it.c); lcd.setTextColor(C_DIM2,C_BG); lcd.setCursor(metaX,y+3); lcd.print(it.c); }
-      lcd.setTextColor(C_FG,C_BG); lcd.setCursor(x,y+3); lcd.print(clipW(it.b,metaX-6-x)); break; }
-    case K_IDLE:{ rail(y,LINE_H); marker(34,y+11,C_GREEN,2); lcd.setTextColor(C_DIM2,C_BG); lcd.setCursor(46,y+3); lcd.print(it.b); break; }
+      lcd.setTextColor(C_DIM,C_BG); lcd.setCursor(x,y+3); lcd.print(clipW(it.b,metaX-6-x)); break; }
+    case K_IDLE:{ rail(y,it.accent); marker(34,y+11,C_GREEN,2); lcd.setTextColor(C_DIM2,C_BG); lcd.setCursor(46,y+3); lcd.print(it.b); break; }
     // 配额行：工具名 + 倒计时（红）/ 已恢复（绿）
-    case K_QUOTA:{ rail(y,LINE_H); marker(34,y+11,it.color,it.dot);
-      lcd.setTextColor(C_DIM,C_BG); lcd.setCursor(46,y+3); String nm=clipW(it.a,80); lcd.print(nm);
+    case K_QUOTA:{ rail(y,it.accent); marker(34,y+11,it.color,it.dot);
+      lcd.setTextColor(C_FG,C_BG); lcd.setCursor(46,y+3); lcd.print(clipW(it.a,80));
       lcd.setTextColor(it.color,C_BG); lcd.setCursor(240-8-textW(it.b),y+3); lcd.print(it.b); break; }
   }
 }
 void drawBody(){
-  lcd.fillRect(0,BODY_TOP,240,BODY_H,C_BG);
-  if(g_itemCount==0){ lcd.setTextColor(C_DIM,C_BG); lcd.setCursor(20,BODY_TOP+50); lcd.print("还没有电脑上报"); return; }
+  int top=tokTop();
+  lcd.fillRect(0,BODY_TOP,240,top-BODY_TOP,C_BG);
+  if(g_itemCount==0){ lcd.setTextColor(C_DIM,C_BG); lcd.setCursor(20,BODY_TOP+60); lcd.print("还没有电脑上报"); return; }
   int y=BODY_TOP;
-  for(int i=g_scroll;i<g_itemCount;i++){ int h=rowH(g_items[i].kind); if(y+h>TOK_TOP) break; drawRow(g_items[i],y); y+=h; }
+  for(int i=g_scroll;i<g_itemCount;i++){ int h=rowH(g_items[i].kind); if(y+h>top) break; drawRow(g_items[i],y); y+=h; }
 }
 
 // ===== 下半屏：token 用量 =====
-// 标题行同时给今日和本月两个总数；每个 AI 一行：名字 + 占比条（按今日）+ 今日用量。
-// 条是灰的——彩色是状态的专属，用量不该来抢眼睛。
+// 最下面一条：token 用量。内容不多，所以只占 104px，不跟任务抢地方。
+// 标题行给今日/本月两个总数；每个 AI 一行：名字 + 占比条 + 今日用量。
+// 占比条用该 AI 的品牌色（和上面的色轨呼应），不用状态色 —— 用量不是状态。
 void drawTokens(){
-  lcd.fillRect(0,TOK_TOP,240,FOOT_Y-TOK_TOP,C_BG);
-  lcd.drawFastHLine(0,TOK_TOP,240,C_HAIR);
+  int top=tokTop();
+  lcd.fillRect(0,top,240,320-top,C_BG);
+  lcd.drawFastHLine(0,top,240,C_HAIR);
 
-  int y=TOK_TOP+5;
-  String today = g_dayTotal>0 ? ("今日 "+fmtTokens(g_dayTotal)) : String("今日 —");
-  lcd.setTextColor(C_FG,C_BG); lcd.setCursor(8,y); lcd.print(today);
-  String mon = "本月 " + (g_monTotal>0 ? fmtTokens(g_monTotal) : String("—"));
+  int y=top+5;
+  lcd.setTextColor(C_DIM2,C_BG); lcd.setCursor(8,y); lcd.print("今日");
+  // 用 ASCII 的 '-' 而不是长破折号 —— efontCN_16 未必有 U+2014，缺字形会显示成方块
+  String today = g_dayTotal>0 ? fmtTokens(g_dayTotal) : String("-");
+  lcd.setTextColor(C_FG,C_BG); lcd.setCursor(8+textW("今日")+6,y); lcd.print(today);
+  String mon = "本月 " + (g_monTotal>0 ? fmtTokens(g_monTotal) : String("-"));
   lcd.setTextColor(C_DIM2,C_BG); lcd.setCursor(240-8-textW(mon),y); lcd.print(mon);
 
-  if(g_useCount==0){
-    lcd.setTextColor(C_DIM2,C_BG); lcd.setCursor(8,TOK_TOP+40); lcd.print("还没有 token 记录"); return;
-  }
-  const int BAR_X=112, BAR_W=64, BAR_H=6;
-  int rows = g_useCount<TOK_ROWS ? g_useCount : TOK_ROWS;
-  for(int i=0;i<rows;i++){
+  const int BAR_X=104, BAR_W=60, BAR_H=5;
+  int r=0;
+  for(int i=0;i<g_useCount && r<TOK_MAX_ROWS;i++){
     UseTool& u=g_use[i];
-    int ry=TOK_TOP+26+i*LINE_H;
-    lcd.setTextColor(C_DIM,C_BG); lcd.setCursor(8,ry+3); lcd.print(clipW(u.name,96));
-    if(!u.known){   // 这个 AI 报不出 token 数
-      lcd.setTextColor(C_DIM2,C_BG); lcd.setCursor(240-8-textW("—"),ry+3); lcd.print("—");
-      continue;
-    }
-    int by=ry+8;
+    if(!u.known || u.d<=0) continue;    // 报不出数 / 今天还没用过的，不占行
+    int ry=top+24+r*TOK_ROW_H;
+    uint16_t acc=accentFor(u.id);
+    lcd.fillRect(3,ry+3,3,TOK_ROW_H-6,acc);                   // 品牌色小标
+    lcd.setTextColor(C_DIM,C_BG); lcd.setCursor(12,ry+2); lcd.print(clipW(u.name,86));
+    int by=ry+7;
     lcd.drawRect(BAR_X,by,BAR_W,BAR_H,C_HAIR);
-    if(g_dayTotal>0 && u.d>0){
+    if(g_dayTotal>0){
       int w=(int)((BAR_W-2)*(double)u.d/(double)g_dayTotal);
       if(w<1)w=1;                       // 有用量就至少留一格，别让小户看着像 0
-      lcd.fillRect(BAR_X+1,by+1,w,BAR_H-2,C_DIM);
+      lcd.fillRect(BAR_X+1,by+1,w,BAR_H-2,acc);
     }
-    String n=fmtTokens(u.d); if(!n.length())n="0";
-    lcd.setTextColor(C_FG,C_BG); lcd.setCursor(240-8-textW(n),ry+3); lcd.print(n);
+    String n=fmtTokens(u.d);
+    lcd.setTextColor(C_FG,C_BG); lcd.setCursor(240-8-textW(n),ry+2); lcd.print(n);
+    r++;
   }
 }
-void drawAll(){ lcd.fillScreen(C_BG); drawHeader(); drawFooter(); drawBody(); drawTokens(); lastScreen="VIEW"; }
+void drawAll(){ lcd.fillScreen(C_BG); drawHeader(); drawBody(); drawTokens(); lastScreen="VIEW"; }
 void drawMsg(const String& title,const String& msg,uint16_t col){ lcd.fillScreen(C_BG);
   lcd.setTextColor(C_DIM2,C_BG); lcd.setCursor(8,9); lcd.print("AISTATUS+"); lcd.drawFastHLine(0,HEAD_H-1,240,C_HAIR);
   lcd.setTextColor(C_FG,C_BG); lcd.setCursor(12,80); lcd.print(title); lcd.setTextColor(col,C_BG); lcd.setCursor(12,104); lcd.print(msg); }
@@ -344,7 +356,7 @@ bool parseNodes(const String& payload){
     for(JsonObject t : n["tools"].as<JsonArray>()){
       if(nd.toolCount>=MAX_TOOLS) break;
       Tool& tl=nd.tools[nd.toolCount]; tl.name=(const char*)(t["tool_name"]|"tool"); tl.quota=(const char*)(t["quota"]|""); tl.taskCount=0;
-      String tid=(const char*)(t["tool_id"]|"");
+      String tid=(const char*)(t["tool_id"]|""); tl.accent=accentFor(tid);
       // 先按 tool_id 占个位，好让下面的 usage 有个像样的显示名（报不出 token 的会停在 known=false）
       int ui=findUse(tid); if(ui<0) ui=addUse(tid);
       if(ui>=0) g_use[ui].name=tl.name;
@@ -419,15 +431,15 @@ void update(bool force){
 }
 
 // ===== 滚动 + 按键 =====
-unsigned long lastManual=0,lastAuto=0; const unsigned long MANUAL_HOLD=6000,AUTO_STEP=2500;
-void scrollTo(int s,bool manual){ int m=maxScroll(); if(s<0)s=0; if(s>m)s=m; if(s!=g_scroll){ g_scroll=s; drawBody(); } if(manual)lastManual=millis(); }
+// 按键留着（装不下时能翻），但屏幕不会自己动 —— 只有内容真的变了才重画。
+void scrollTo(int s){ int m=maxScroll(); if(s<0)s=0; if(s>m)s=m; if(s!=g_scroll){ g_scroll=s; drawBody(); } }
 void readButtons(){
   bool k1=digitalRead(KEY1),k2=digitalRead(KEY2),k3=digitalRead(KEY3),k4=digitalRead(KEY4); unsigned long now=millis();
   if(now-lastKey>=DEBOUNCE){
-    if(k1L==HIGH&&k1==LOW){lastKey=now; scrollTo(g_scroll-1,true);}
-    if(k2L==HIGH&&k2==LOW){lastKey=now; scrollTo(g_scroll+1,true);}
-    if(k3L==HIGH&&k3==LOW){lastKey=now; scrollTo(0,true);}
-    if(k4L==HIGH&&k4==LOW){lastKey=now; g_collapsed=!g_collapsed; g_scroll=0; refreshItems(); drawAll(); lastManual=now;}
+    if(k1L==HIGH&&k1==LOW){lastKey=now; scrollTo(g_scroll-1);}
+    if(k2L==HIGH&&k2==LOW){lastKey=now; scrollTo(g_scroll+1);}
+    if(k3L==HIGH&&k3==LOW){lastKey=now; scrollTo(0);}
+    if(k4L==HIGH&&k4==LOW){lastKey=now; g_collapsed=!g_collapsed; g_scroll=0; refreshItems(); drawAll();}
   }
   k1L=k1;k2L=k2;k3L=k3;k4L=k4;
 }
@@ -445,13 +457,16 @@ void setup(){
   C_BG=lcd.color565(20,21,25); C_FG=lcd.color565(232,232,234); C_DIM=lcd.color565(162,165,172); C_DIM2=lcd.color565(120,124,132);
   C_HAIR=lcd.color565(48,50,56); C_DEVBG=lcd.color565(32,35,42);
   C_GREEN=lcd.color565(34,224,122); C_YELLOW=lcd.color565(255,192,46); C_RED=lcd.color565(255,77,77);
+  // 各 AI 的品牌色（与桌面端 toolAccent 一致）
+  C_ACC_CLA=lcd.color565(217,119,87); C_ACC_COD=lcd.color565(114,123,247); C_ACC_CUR=lcd.color565(155,158,166); C_ACC_DEF=lcd.color565(107,110,117);
   connectWiFi(); update(true);
 }
 void loop(){
   readButtons(); unsigned long now=millis();
   static unsigned long lastFetch=0; if(now-lastFetch>=3000){ lastFetch=now; update(false); }
-  // 配额倒计时要自己走字（服务端载荷不变，签名不会变），到点自动转绿
+  // 配额倒计时要自己走字（服务端载荷不变，签名不会变），到点自动转绿。
+  // 只在真有配额行时才动，且 30s 一次 —— 屏幕必须是静的，除非内容真的变了。
   static unsigned long lastCd=0;
-  if(g_hasQuota && now-lastCd>=10000){ lastCd=now; refreshItems(); drawHeader(); drawBody(); }
-  if(maxScroll()>0 && now-lastManual>MANUAL_HOLD && now-lastAuto>AUTO_STEP){ lastAuto=now; int nx=g_scroll+1; if(nx>maxScroll())nx=0; g_scroll=nx; drawBody(); }
+  if(g_hasQuota && now-lastCd>=30000){ lastCd=now; refreshItems(); drawBody(); }
+  // 不做自动轮滚：画面自己往下挪 = 乱跳。装不下时用 K1/K2 手动翻。
 }
