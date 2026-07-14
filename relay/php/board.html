@@ -99,6 +99,11 @@
   .trow .st.on{color:var(--green)}
   .trow .del{background:none;border:none;color:var(--dim2);cursor:pointer;font-size:12px}
   .trow .del:hover{color:var(--red)}
+  /* 名字可点着改 */
+  .trow .lbl.edit{cursor:text;border-bottom:1px dashed transparent;padding-bottom:1px}
+  .trow .lbl.edit:hover{border-bottom-color:var(--hair2)}
+  .trow .lblin{min-width:88px;max-width:150px;background:var(--card2);border:1px solid var(--green);border-radius:6px;color:var(--fg);font:inherit;font-weight:600;padding:3px 6px}
+  .trow .lblin:focus{outline:none}
 
   /* ---------- 登录门 ---------- */
   .auth{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;padding:20px;background:var(--bg)}
@@ -283,7 +288,8 @@ $("manage").onclick=()=>{ manageOn=!manageOn; $("mgmt").hidden=!manageOn; $("man
 async function renderMgmt(){
   let toks=[];
   try{ toks=(await(await api("/api/admin/tokens")).json()).tokens||[]; }catch(e){ return; }
-  const rows=toks.map(t=>`<div class="trow"><span class="lbl">${esc(t.label||"(未命名)")}</span>
+  // 名字可点着改：点一下变成输入框，回车/失焦保存，Esc 取消
+  const rows=toks.map(t=>`<div class="trow"><span class="lbl edit" data-lbl="${esc(t.token)}" title="点击改名">${esc(t.label||"(未命名)")}</span>
     <span class="st ${t.online?'on':''}">${t.online?"在线":(t.last_seen?"离线":"未使用")}</span>
     <button class="copybtn" data-cp="${esc(t.token)}">复制令牌</button>
     <button class="del" data-deltok="${esc(t.token)}">删除</button></div>`).join("");
@@ -296,8 +302,28 @@ async function renderMgmt(){
       if(r.token){ await renderMgmt(); $("newtok").innerHTML=`<div class="newtok"><div class="lb">已为「${esc(label||"设备")}」生成令牌，复制填进那台电脑：</div><div class="row"><code>${esc(r.token)}</code><button class="copybtn" id="cpnew">复制</button></div></div>`; $("cpnew").onclick=()=>copy(r.token,$("cpnew")); }
     }catch(e){}
   };
+  $("mgmt").querySelectorAll("[data-lbl]").forEach(sp=>sp.onclick=()=>startRename(sp));
   $("mgmt").querySelectorAll("[data-cp]").forEach(b=>b.onclick=()=>copy(b.dataset.cp,b));
   $("mgmt").querySelectorAll("[data-deltok]").forEach(b=>b.onclick=async()=>{ if(confirm("删除这个令牌？那台电脑会无法再上报。")){ try{ await api("/api/admin/tokens/delete",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({token:b.dataset.deltok})}); renderMgmt(); }catch(e){} } });
+}
+// 点名字 -> 就地变输入框。回车/失焦保存，Esc 取消。名字没变就不发请求。
+function startRename(span){
+  const tok=span.dataset.lbl, old=span.textContent==="(未命名)"?"":span.textContent;
+  const inp=document.createElement("input");
+  inp.className="lblin"; inp.value=old; inp.maxLength=40; inp.placeholder="设备名";
+  span.replaceWith(inp); inp.focus(); inp.select();
+  let done=false;
+  const finish=async(save)=>{
+    if(done) return; done=true;
+    const v=inp.value.trim();
+    if(save && v!==old){
+      try{ await api("/api/admin/tokens/label",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({token:tok,label:v})}); }
+      catch(e){ /* 失败就当没改，renderMgmt 会把真实值刷回来 */ }
+    }
+    renderMgmt();
+  };
+  inp.onkeydown=e=>{ if(e.key==="Enter"){e.preventDefault(); finish(true);} else if(e.key==="Escape"){e.preventDefault(); finish(false);} };
+  inp.onblur=()=>finish(true);
 }
 function copy(text,btn){ navigator.clipboard.writeText(text).then(()=>{ const o=btn.textContent; btn.textContent="已复制"; btn.classList.add("done"); setTimeout(()=>{btn.textContent=o;btn.classList.remove("done");},1200); }).catch(()=>{}); }
 

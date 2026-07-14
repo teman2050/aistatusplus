@@ -356,6 +356,24 @@ if ($method === 'POST' && $path === '/api/admin/tokens') {
     });
     out(200, ['ok' => true, 'token' => $newtok]);
 }
+// 改令牌标签（管理面板里那个名字）
+if ($method === 'POST' && $path === '/api/admin/tokens/label') {
+    if (!access_ok($cfg, $token)) out(401, ['ok' => false, 'error' => 'unauthorized']);
+    $b = body_json();
+    $t = (is_array($b) && isset($b['token']) && is_string($b['token'])) ? $b['token'] : null;
+    if ($t === null) out(400, ['ok' => false, 'error' => 'missing token']);
+    $label = (is_array($b) && isset($b['label']) && is_string($b['label'])) ? trim($b['label']) : '';
+    // 截到 40 个「字」（不是字节，否则中文会被从中间切断变乱码）。
+    // 用 PCRE 的 /u 而不是 mb_substr —— 这份中转别处一概没用 mbstring，不给它新增扩展依赖。
+    if (preg_match_all('/./us', $label, $m) > 40) $label = implode('', array_slice($m[0], 0, 40));
+    $found = false;
+    update_json($tokensFile, function (array $tk) use ($t, $label, &$found): array {
+        if (isset($tk[$t])) { $tk[$t]['label'] = $label; $found = true; }
+        return $tk;
+    });
+    if (!$found) out(404, ['ok' => false, 'error' => 'no such token']);
+    out(200, ['ok' => true, 'label' => $label]);
+}
 if ($method === 'POST' && $path === '/api/admin/tokens/delete') {
     if (!access_ok($cfg, $token)) out(401, ['ok' => false, 'error' => 'unauthorized']);
     $b = body_json();
