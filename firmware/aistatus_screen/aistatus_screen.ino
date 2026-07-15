@@ -225,8 +225,9 @@ const int HEAD_H=34, LINE_H=22, GAP_H=12;
 const int BODY_TOP=HEAD_H;
 const int TOK_ROW_H=20, TOK_MAX_ROWS=3;
 
-// 报不出 token 的 AI（Cursor：会话在 SQLite 里，拿不到）不占行 —— 一行永远显示 "-" 是纯占地方。
-int tokRows(){ int n=0; for(int i=0;i<g_useCount && n<TOK_MAX_ROWS;i++) if(g_use[i].known && g_use[i].d>0) n++; return n; }
+// 按【本月】用量出行：这个月用过的 AI 都显示，哪怕今天没碰（否则今天没用的那家整月用量就看不见了）。
+// 报不出 token 的 AI（本月也没数）不占行。
+int tokRows(){ int n=0; for(int i=0;i<g_useCount && n<TOK_MAX_ROWS;i++) if(g_use[i].known && g_use[i].m>0) n++; return n; }
 // 面板高度 = 分隔线 + 标题行 + 实际行数；一个都没有时只留标题（还没记到用量的头几天）
 int tokH(){ return 24 + tokRows()*TOK_ROW_H + 6; }
 int tokTop(){ return 320 - tokH(); }
@@ -291,8 +292,9 @@ void drawBody(){
 }
 
 // ===== 下半屏：token 用量 =====
-// 最下面一条：token 用量。内容不多，所以只占 104px，不跟任务抢地方。
-// 标题行给今日/本月两个总数；每个 AI 一行：名字 + 占比条 + 今日用量。
+// 最下面一条，不跟任务抢地方，高度按行数收缩。
+// 标题行给今日/本月两个总数；每个 AI 一行：名字 + 占比条 + 本月用量。
+// 按【本月】出行与排序：一个 AI 今天没碰，它整月的用量也不该消失（这正是之前只剩一行的原因）。
 // 占比条用该 AI 的品牌色（和上面的色轨呼应），不用状态色 —— 用量不是状态。
 void drawTokens(){
   int top=tokTop();
@@ -311,19 +313,19 @@ void drawTokens(){
   int r=0;
   for(int i=0;i<g_useCount && r<TOK_MAX_ROWS;i++){
     UseTool& u=g_use[i];
-    if(!u.known || u.d<=0) continue;    // 报不出数 / 今天还没用过的，不占行
+    if(!u.known || u.m<=0) continue;    // 本月没用过 / 报不出数的，不占行
     int ry=top+24+r*TOK_ROW_H;
     uint16_t acc=accentFor(u.id);
     lcd.fillRect(3,ry+3,3,TOK_ROW_H-6,acc);                   // 品牌色小标
     lcd.setTextColor(C_DIM,C_BG); lcd.setCursor(12,ry+2); lcd.print(clipW(u.name,86));
     int by=ry+7;
     lcd.drawRect(BAR_X,by,BAR_W,BAR_H,C_HAIR);
-    if(g_dayTotal>0){
-      int w=(int)((BAR_W-2)*(double)u.d/(double)g_dayTotal);
+    if(g_monTotal>0){
+      int w=(int)((BAR_W-2)*(double)u.m/(double)g_monTotal);
       if(w<1)w=1;                       // 有用量就至少留一格，别让小户看着像 0
       lcd.fillRect(BAR_X+1,by+1,w,BAR_H-2,acc);
     }
-    String n=fmtTokens(u.d);
+    String n=fmtTokens(u.m);
     lcd.setTextColor(C_FG,C_BG); lcd.setCursor(240-8-textW(n),ry+2); lcd.print(n);
     r++;
   }
@@ -379,10 +381,10 @@ bool parseNodes(const String& payload){
     }
     g_nodeCount++;
   }
-  // 按今日用量从大到小（报不出数的排最后）——最费的那个应该在第一行
+  // 按本月用量从大到小（报不出数的排最后）——最费的那个应该在第一行
   for(int i=1;i<g_useCount;i++){
     UseTool key=g_use[i]; int j=i-1;
-    while(j>=0 && ((!g_use[j].known && key.known) || (g_use[j].known==key.known && g_use[j].d<key.d))){ g_use[j+1]=g_use[j]; j--; }
+    while(j>=0 && ((!g_use[j].known && key.known) || (g_use[j].known==key.known && g_use[j].m<key.m))){ g_use[j+1]=g_use[j]; j--; }
     g_use[j+1]=key;
   }
   return true;
@@ -408,7 +410,7 @@ String buildSig(){
   for(int i=0;i<g_nodeCount;i++){ Node&nd=g_nodes[i]; s+=nd.name; s+=nd.online?"1":"0"; s+=nd.net; s+="|"; for(int t=0;t<nd.toolCount;t++){ Tool&tl=nd.tools[t]; s+=tl.name; s+=tl.quota; s+=":"; for(int k=0;k<tl.taskCount;k++){ s+=tl.tasks[k].vs; s+=tl.tasks[k].ws; s+=tl.tasks[k].txt; s+=";"; } s+="#"; } }
   // 用量变了也要重画下半屏。只比显示出来的精度（fmtTokens），不然每几个 token 就整屏重绘一次。
   s+="U"; s+=fmtTokens(g_dayTotal); s+="/"; s+=fmtTokens(g_monTotal);
-  for(int i=0;i<g_useCount;i++){ s+=g_use[i].id; s+=fmtTokens(g_use[i].d); s+=","; }
+  for(int i=0;i<g_useCount;i++){ s+=g_use[i].id; s+=fmtTokens(g_use[i].m); s+=","; }
   return s;
 }
 
