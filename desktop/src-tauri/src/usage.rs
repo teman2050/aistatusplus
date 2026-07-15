@@ -43,6 +43,10 @@ pub struct Usage {
     #[serde(default)]
     month_tokens: HashMap<String, u64>, // tool_id -> 本月
     #[serde(default)]
+    day_model_tokens: HashMap<String, HashMap<String, u64>>, // tool_id -> model_id -> 今日
+    #[serde(default)]
+    month_model_tokens: HashMap<String, HashMap<String, u64>>, // tool_id -> model_id -> 本月
+    #[serde(default)]
     marks: HashMap<String, Mark>, // "tool|session" -> 会话累计水位
 
     #[serde(skip)]
@@ -98,6 +102,20 @@ impl CursorEvent {
     }
 }
 
+fn safe_model_id(model: Option<&str>) -> Option<&str> {
+    let model = model?.trim();
+    if model.is_empty()
+        || model == "<synthetic>"
+        || model.len() > 128
+        || !model
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.'))
+    {
+        return None;
+    }
+    Some(model)
+}
+
 impl Usage {
     pub fn load(dir: &Path) -> Usage {
         let mut u: Usage = fs::read_to_string(usage_path(dir))
@@ -115,11 +133,13 @@ impl Usage {
         if self.day != day {
             self.day = day;
             self.day_tokens.clear();
+            self.day_model_tokens.clear();
             self.dirty = true;
         }
         if self.month != month {
             self.month = month;
             self.month_tokens.clear();
+            self.month_model_tokens.clear();
             self.dirty = true;
         }
     }
@@ -129,7 +149,21 @@ impl Usage {
     /// 头一次见到某个会话时只立水位、不计数：装上本工具之前那个会话已经烧掉的 token 无从知道
     /// 是哪天烧的，一股脑记到今天会凭空冒出个巨大的数（Codex 一个长会话可以累计到几千万）。
     /// 代价只是每个新会话第一次上报的那一点点不计——稳态下新会话本来就从 0 开始，几乎不损失。
+    #[cfg(test)]
     pub fn record(&mut self, tool_id: &str, session: &str, session_total: u64) {
+        self.record_model(tool_id, session, session_total, None);
+    }
+
+    /// Record a cumulative session watermark and attribute only its new delta to the actual model.
+    /// Missing/unsafe model ids are deliberately left out of the model buckets; snapshot() exposes
+    /// their difference from the preserved tool total as `unknown`.
+    pub fn record_model(
+        &mut self,
+        tool_id: &str,
+        session: &str,
+        session_total: u64,
+        model: Option<&str>,
+    ) {
         self.roll();
         let key = format!("{tool_id}|{session}");
         let seen = now_secs();
@@ -154,6 +188,20 @@ impl Usage {
         if delta > 0 {
             *self.day_tokens.entry(tool_id.to_string()).or_default() += delta;
             *self.month_tokens.entry(tool_id.to_string()).or_default() += delta;
+            if let Some(model) = safe_model_id(model) {
+                *self
+                    .day_model_tokens
+                    .entry(tool_id.to_string())
+                    .or_default()
+                    .entry(model.to_string())
+                    .or_default() += delta;
+                *self
+                    .month_model_tokens
+                    .entry(tool_id.to_string())
+                    .or_default()
+                    .entry(model.to_string())
+                    .or_default() += delta;
+            }
         }
         if changed {
             self.dirty = true;
@@ -213,10 +261,43 @@ impl Usage {
         let tools: Vec<serde_json::Value> = ids
             .iter()
             .map(|id| {
+                let day_total = self.day_tokens.get(*id).copied().unwrap_or(0);
+                let month_total = self.month_tokens.get(*id).copied().unwrap_or(0);
+                let day_models = self.day_model_tokens.get(*id);
+                let month_models = self.month_model_tokens.get(*id);
+                let mut model_ids: Vec<&String> = day_models
+                    .into_iter()
+                    .flat_map(|m| m.keys())
+                    .chain(month_models.into_iter().flat_map(|m| m.keys()))
+                    .collect();
+                model_ids.sort();
+                model_ids.dedup();
+                let mut models: Vec<serde_json::Value> = model_ids
+                    .iter()
+                    .map(|model| {
+                        serde_json::json!({
+                            "id": model,
+                            "d": day_models.and_then(|m| m.get(*model)).copied().unwrap_or(0),
+                            "m": month_models.and_then(|m| m.get(*model)).copied().unwrap_or(0),
+                        })
+                    })
+                    .collect();
+                let known_day = day_models.map(|m| m.values().sum()).unwrap_or(0);
+                let known_month = month_models.map(|m| m.values().sum()).unwrap_or(0);
+                let unknown_day = day_total.saturating_sub(known_day);
+                let unknown_month = month_total.saturating_sub(known_month);
+                if unknown_day > 0 || unknown_month > 0 {
+                    models.push(serde_json::json!({
+                        "id": "unknown",
+                        "d": unknown_day,
+                        "m": unknown_month,
+                    }));
+                }
                 serde_json::json!({
                     "id": id,
-                    "d": self.day_tokens.get(*id).copied().unwrap_or(0),
-                    "m": self.month_tokens.get(*id).copied().unwrap_or(0),
+                    "d": day_total,
+                    "m": month_total,
+                    "models": models,
                 })
             })
             .collect();
@@ -412,6 +493,49 @@ mod tests {
         assert_eq!(tools[0]["d"], 50);
         assert_eq!(tools[1]["id"], "codex");
         assert_eq!(tools[1]["d"], 800);
+    }
+
+    #[test]
+    fn same_session_deltas_are_attributed_by_model_without_duplicates() {
+        let mut u = mem();
+        u.record_model("codex", "s1", 100, Some("gpt-5.5"));
+        u.record_model("codex", "s1", 200, Some("gpt-5.5"));
+        u.record_model("codex", "s1", 200, Some("gpt-5.5"));
+        u.record_model("codex", "s1", 350, Some("gpt-5.6-sol"));
+        let snap = u.snapshot();
+        let tool = &snap["tools"][0];
+        assert_eq!(tool["d"], 250);
+        assert_eq!(tool["models"][0]["id"], "gpt-5.5");
+        assert_eq!(tool["models"][0]["d"], 100);
+        assert_eq!(tool["models"][1]["id"], "gpt-5.6-sol");
+        assert_eq!(tool["models"][1]["d"], 150);
+    }
+
+    #[test]
+    fn old_totals_and_unidentified_models_are_exposed_as_unknown_residual() {
+        let mut u = mem();
+        u.day_tokens.insert("claude_code".to_string(), 500);
+        u.month_tokens.insert("claude_code".to_string(), 900);
+        u.record_model("claude_code", "s1", 100, Some("<synthetic>"));
+        u.record_model("claude_code", "s1", 200, Some("<synthetic>"));
+        let snap = u.snapshot();
+        let tool = &snap["tools"][0];
+        assert_eq!(tool["d"], 600);
+        assert_eq!(tool["m"], 1000);
+        assert_eq!(tool["models"][0]["id"], "unknown");
+        assert_eq!(tool["models"][0]["d"], 600);
+        assert_eq!(tool["models"][0]["m"], 1000);
+    }
+
+    #[test]
+    fn cursor_without_a_confirmed_model_is_reconciled_as_unknown() {
+        let mut u = mem();
+        u.apply_cursor_events(&[ev(today_noon_ms(), 10, 20, 30)]);
+        let snap = u.snapshot();
+        assert_eq!(snap["tools"][0]["id"], "cursor");
+        assert_eq!(snap["tools"][0]["d"], 60);
+        assert_eq!(snap["tools"][0]["models"][0]["id"], "unknown");
+        assert_eq!(snap["tools"][0]["models"][0]["d"], 60);
     }
 
     #[test]

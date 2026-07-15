@@ -225,6 +225,8 @@ pub struct IncomingEvent {
     #[serde(default)]
     pub tokens: Option<u64>,
     #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
     pub transcript_path: Option<String>,
     #[serde(default)]
     pub quota_reset: Option<String>,
@@ -339,8 +341,15 @@ impl Store {
     }
 
     /// 记一个工具某会话的累计 token（Codex rollout 走这条；hook 事件走 apply）。
-    pub fn record_tokens(&mut self, tool_id: &str, session: &str, session_total: u64) {
-        self.usage.record(tool_id, session, session_total);
+    pub fn record_tokens_model(
+        &mut self,
+        tool_id: &str,
+        session: &str,
+        session_total: u64,
+        model: Option<&str>,
+    ) {
+        self.usage
+            .record_model(tool_id, session, session_total, model);
     }
 
     /// Record a tool's live rate-limit usage (called by the Codex rollout watcher). None clears it.
@@ -379,7 +388,8 @@ impl Store {
             ev.tokens,
             ev.session_id.as_deref().or(ev.task_id.as_deref()),
         ) {
-            self.usage.record(&ev.tool_id, sid, total);
+            self.usage
+                .record_model(&ev.tool_id, sid, total, ev.model.as_deref());
         }
         match ev.event_type.as_str() {
             "tool_connected" => {
@@ -749,6 +759,7 @@ mod tests {
             status: None,
             message: Some("running xcodebuild".to_string()),
             tokens: None,
+            model: None,
             transcript_path: None,
             quota_reset: None,
             timestamp: Some("2026-07-05T10:00:00+09:00".to_string()),
@@ -829,6 +840,7 @@ mod tests {
             status: None,
             message: None,
             tokens: None,
+            model: None,
             transcript_path: None,
             quota_reset: None,
             timestamp: None,
@@ -874,6 +886,7 @@ mod tests {
             status: None,
             message: None,
             tokens: None,
+            model: None,
             transcript_path: None,
             quota_reset: None,
             timestamp: None,

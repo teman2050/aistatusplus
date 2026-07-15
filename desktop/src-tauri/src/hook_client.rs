@@ -42,8 +42,8 @@ const TRANSCRIPT_MAX_BYTES: u64 = 80 * 1024 * 1024;
 // "配额" also matches Chinese-locale quota errors (bilingual detection).
 const LIMIT_HINT: &[&str] = &["usage limit", "session limit", "hit your", "配额", "quota"];
 
-/// Cumulative input+output+cache tokens for the session; None when unknown.
-fn transcript_tokens(path: &str) -> Option<u64> {
+/// Latest input+output+cache watermark and the actual model from the same assistant message.
+fn transcript_usage(path: &str) -> Option<(u64, Option<String>)> {
     use std::io::BufRead;
     let meta = std::fs::metadata(path).ok()?;
     if meta.len() > TRANSCRIPT_MAX_BYTES {
@@ -54,6 +54,7 @@ fn transcript_tokens(path: &str) -> Option<u64> {
     // cache_read re-reads the whole context every turn (~hundreds of K), so summing it across
     // a long session runs away to hundreds of millions ("473.2m") — a meaningless display.
     let mut latest: u64 = 0;
+    let mut latest_model = None;
     for line in std::io::BufReader::new(file).lines() {
         let Ok(line) = line else { break };
         if !line.contains("\"usage\"") {
@@ -74,9 +75,14 @@ fn transcript_tokens(path: &str) -> Option<u64> {
         }
         if sum > 0 {
             latest = sum;
+            latest_model = v["message"]["model"]
+                .as_str()
+                .map(str::trim)
+                .filter(|m| !m.is_empty() && *m != "<synthetic>")
+                .map(str::to_string);
         }
     }
-    (latest > 0).then_some(latest)
+    (latest > 0).then_some((latest, latest_model))
 }
 
 fn workspace_from_cwd(cwd: &str) -> String {
@@ -141,8 +147,11 @@ fn build_event(data: &Value) -> Option<Value> {
         }
         // PreToolUse / PostToolUse / Stop: read the transcript for tokens and quota/throttle state
         "PreToolUse" | "PostToolUse" | "Stop" => {
-            if let Some(tokens) = transcript.and_then(transcript_tokens) {
+            if let Some((tokens, model)) = transcript.and_then(transcript_usage) {
                 base["tokens"] = json!(tokens);
+                if let Some(model) = model {
+                    base["model"] = json!(model);
+                }
             }
             let blocked = transcript.map(transcript_limit).unwrap_or(Blocked::Clear);
             if matches!(blocked, Blocked::Quota { .. }) {
@@ -443,7 +452,7 @@ mod tests {
         let mut f = std::fs::File::create(&path).unwrap();
         writeln!(
             f,
-            r#"{{"sessionId":"s1","message":{{"usage":{{"input_tokens":10,"output_tokens":5,"cache_read_input_tokens":85}}}}}}"#
+            r#"{{"sessionId":"s1","message":{{"model":"claude-opus-4-8","usage":{{"input_tokens":10,"output_tokens":5,"cache_read_input_tokens":85}}}}}}"#
         )
         .unwrap();
         let mut data = payload("PostToolUse");
@@ -453,6 +462,25 @@ mod tests {
         assert_eq!(ev["status"], "running");
         assert_eq!(ev["message"], "Bash");
         assert_eq!(ev["tokens"], 100);
+        assert_eq!(ev["model"], "claude-opus-4-8");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn synthetic_transcript_model_is_not_reported() {
+        let mut path = std::env::temp_dir();
+        path.push(format!("asb_hookclient_synthetic_{}.jsonl", std::process::id()));
+        let mut f = std::fs::File::create(&path).unwrap();
+        writeln!(
+            f,
+            r#"{{"message":{{"model":"<synthetic>","usage":{{"input_tokens":10}}}}}}"#
+        )
+        .unwrap();
+        let mut data = payload("PostToolUse");
+        data["transcript_path"] = json!(path.to_string_lossy());
+        let ev = build_event(&data).unwrap();
+        assert_eq!(ev["tokens"], 10);
+        assert!(ev.get("model").is_none());
         let _ = std::fs::remove_file(&path);
     }
 

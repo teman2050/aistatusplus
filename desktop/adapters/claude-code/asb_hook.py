@@ -33,7 +33,7 @@ def transcript_stats(path):
     - reset_at: reset time parsed from the limit text (e.g. "9:30pm")
     - throttled: a transient throttle (429/overloaded) in the tail with no successful message after it
     """
-    out = {"tokens": None, "limit_active": False, "reset_at": None, "throttled": False}
+    out = {"tokens": None, "model": None, "limit_active": False, "reset_at": None, "throttled": False}
     if not path or not os.path.isfile(path):
         return out
     try:
@@ -47,15 +47,21 @@ def transcript_stats(path):
                 if '"usage"' not in line:
                     continue
                 try:
-                    usage = (json.loads(line).get("message") or {}).get("usage") or {}
+                    message = json.loads(line).get("message") or {}
+                    usage = message.get("usage") or {}
                 except Exception:
                     continue
-                total += (
+                line_total = (
                     usage.get("input_tokens", 0)
                     + usage.get("output_tokens", 0)
                     + usage.get("cache_creation_input_tokens", 0)
                     + usage.get("cache_read_input_tokens", 0)
                 )
+                total += line_total
+                if line_total > 0:
+                    model = str(message.get("model") or "").strip()
+                    if model and model != "<synthetic>":
+                        out["model"] = model
         out["tokens"] = total if total > 0 else None
 
         # tail scan to judge the "current" error: is there a successful usage after limit/throttle?
@@ -127,6 +133,8 @@ def build_event(data: dict):
         event = dict(base)
         if st["tokens"] is not None:
             event["tokens"] = st["tokens"]
+        if st["model"] is not None:
+            event["model"] = st["model"]
         if st["limit_active"]:
             # quota row text and countdown are localized on the frontend
             # (the backend transcript scan fills quota_reset)

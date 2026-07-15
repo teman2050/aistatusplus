@@ -226,7 +226,7 @@ mod tests {
             tool_id: "claude_code".to_string(),
             event_type: "tool_connected".to_string(),
             workspace: None, cwd: None, session_id: Some("s".to_string()), task_id: None,
-            status: None, message: None, tokens: None, transcript_path: None,
+            status: None, message: None, tokens: None, model: None, transcript_path: None,
             quota_reset: None, timestamp: Some("2026-07-15T10:00:00+08:00".to_string()),
         });
         let port = start(store.clone(), &[7921, 7923, 7927]).expect("bind a test port");

@@ -315,6 +315,7 @@ mod tests {
             status: None,
             message: Some("editing server.rs".to_string()),
             tokens: None,
+            model: None,
             transcript_path: None,
             quota_reset: None,
             timestamp: Some("2026-07-12T10:00:00+08:00".to_string()),

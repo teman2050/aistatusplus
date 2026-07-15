@@ -98,6 +98,7 @@ mod tests {
             status: None,
             message: Some("editing server.rs".to_string()),
             tokens: None,
+            model: None,
             transcript_path: None,
             quota_reset: None,
             timestamp: Some("2026-07-12T10:00:00+08:00".to_string()),
@@ -108,6 +109,13 @@ mod tests {
     #[test]
     fn node_body_carries_identity_and_raw_snapshot() {
         let store = store_with_running_task();
+        {
+            let mut s = store.lock().unwrap();
+            s.usage
+                .record_model("claude_code", "t1", 100, Some("claude-opus-4-8"));
+            s.usage
+                .record_model("claude_code", "t1", 250, Some("claude-opus-4-8"));
+        }
         let body = node_body(&store, "node-abc", "PC-A");
         assert_eq!(body["id"], "node-abc");
         assert_eq!(body["name"], "PC-A");
@@ -117,5 +125,13 @@ mod tests {
         let tasks = body["tasks"].as_array().unwrap();
         assert!(tasks.iter().any(|t| t["visible_status"] == "running"));
         assert!(body["network"].as_str().is_some());
+        let usage_tool = body["usage"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["id"] == "claude_code")
+            .unwrap();
+        assert_eq!(usage_tool["d"], 150);
+        assert_eq!(usage_tool["models"][0]["id"], "claude-opus-4-8");
     }
 }

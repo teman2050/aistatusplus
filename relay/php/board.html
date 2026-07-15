@@ -27,7 +27,13 @@
   .hbtn{background:var(--card2);color:var(--fg);border:1px solid var(--hair);border-radius:8px;padding:6px 12px;font-size:12px;cursor:pointer;margin-left:6px}
   .hbtn:hover{border-color:var(--hair2);background:#2a2f3d}
 
-  .wrap{max-width:600px;margin:0 auto;padding:12px}
+  .wrap{max-width:1360px;margin:0 auto;padding:16px 18px 22px}
+  .dashboard-grid{display:grid;grid-template-columns:minmax(360px,.75fr) minmax(560px,1.45fr);grid-template-areas:"tasks usage" "quota usage";gap:14px;align-items:start}
+  .dashboard-grid.usage-hidden{grid-template-columns:1fr;grid-template-areas:"tasks" "quota"}
+  .panel{min-width:0;background:var(--card);border:1px solid var(--hair);border-radius:12px;padding:16px}
+  .panel-title{margin:0 0 12px;font-size:15px;font-weight:650;letter-spacing:.2px}
+  .task-panel{grid-area:tasks;max-height:52vh;overflow:auto}
+  .quota-panel{grid-area:quota}
 
   /* ---------- 空状态引导 ---------- */
   .onboard{background:var(--card);border:1px solid var(--hair);border-radius:14px;padding:26px 22px;text-align:center;margin-top:22px}
@@ -44,6 +50,7 @@
 
   /* ---------- 设备树（沿用已验证的 AI status 渲染） ---------- */
   .dev{border:1px solid var(--hair);border-radius:10px;overflow:hidden;margin-bottom:10px}
+  .dev:last-child{margin-bottom:0}
   .dev-head{display:flex;align-items:center;gap:9px;background:rgba(255,255,255,.05);padding:8px 12px}
   .dev-head .d{width:9px;height:9px;border-radius:50%;flex:none;background:var(--green)}
   .dev-head .d.off{background:var(--idle)}
@@ -119,8 +126,24 @@
   .authcard .msg.err{color:var(--red)}
   .empty{color:var(--dim);text-align:center;padding:30px}
 
+  /* ---------- 配额聚合 ---------- */
+  .quota-list{display:flex;flex-direction:column;gap:10px}
+  .quota-tool{border:1px solid var(--hair);border-radius:10px;padding:10px 11px;box-shadow:inset 3px 0 0 var(--accent,#6b6e75)}
+  .quota-tool-head{font-weight:650;margin-bottom:6px}
+  .quota-metrics{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:7px}
+  .quota-metric{min-width:0;background:var(--card2);border-radius:8px;padding:7px 8px}
+  .quota-metric .label{display:block;color:var(--dim2);font-size:11px}
+  .quota-metric .value{display:block;color:var(--fg);font-weight:650;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+  .quota-metric .reset{display:block;color:var(--dim2);font-size:10px;margin-top:1px}
+  .quota-blocks{border-top:1px solid var(--hair);margin-top:12px;padding-top:10px}
+  .quota-blocks h4{margin:0 0 7px;color:var(--red);font-size:12px;font-weight:650}
+  .quota-block{display:flex;align-items:baseline;gap:7px;color:var(--dim);padding:4px 0;min-width:0}
+  .quota-block .name{color:var(--fg);font-weight:600;white-space:nowrap}
+  .quota-block .device{color:var(--dim2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .quota-block .reason{margin-left:auto;color:var(--red);text-align:right}
+
   /* ---------- token 用量 ---------- */
-  .usage{background:var(--card);border:1px solid var(--hair);border-radius:12px;padding:16px;margin-bottom:12px}
+  .usage{grid-area:usage;min-width:0;background:var(--card);border:1px solid var(--hair);border-radius:12px;padding:16px;overflow:hidden}
   .usage .top{display:flex;align-items:baseline;gap:10px;margin-bottom:2px}
   .usage h3{margin:0;font-size:14px;font-weight:650}
   .usage .sum{color:var(--dim2);font-size:12px}
@@ -150,9 +173,14 @@
   .ulg .bar{flex:1;height:7px;border-radius:4px;background:var(--card2);overflow:hidden;display:flex}
   .ulg .bar i{display:block;height:100%}
   .ulg .v{color:var(--dim);font-variant-numeric:tabular-nums;min-width:52px;text-align:right}
-  .ulg .srcs{margin:0 0 6px 17px;color:var(--dim2);font-size:11px;display:flex;flex-wrap:wrap;gap:10px}
-  .ulg .srcs span{display:inline-flex;align-items:center;gap:5px}
-  .ulg .srcs i{width:6px;height:6px;border-radius:50%;display:inline-block}
+  .models{margin:1px 0 5px 17px;padding:5px 8px;background:rgba(255,255,255,.025);border-left:2px solid var(--hair2);border-radius:0 7px 7px 0}
+  .model-label,.source-label{color:var(--dim2);font-size:10px;font-weight:650;letter-spacing:.3px}
+  .model-row{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:baseline;gap:10px;padding:2px 0;font-size:11px}
+  .model-name{min-width:0;color:var(--dim);overflow-wrap:anywhere}
+  .model-total{color:var(--fg);font-variant-numeric:tabular-nums;white-space:nowrap}
+  .ulegend .srcs{margin:0 0 7px 17px;color:var(--dim2);font-size:11px;display:flex;flex-wrap:wrap;align-items:center;gap:5px 10px}
+  .ulegend .srcs span{display:inline-flex;align-items:center;gap:5px;min-width:0}
+  .ulegend .srcs i{width:6px;height:6px;border-radius:50%;display:inline-block;flex:none}
 
   /* ---------- 周额度对比 ---------- */
   .wk{border-top:1px solid var(--hair);margin-top:14px;padding-top:12px}
@@ -167,6 +195,37 @@
   .wk-k{display:inline-block;width:9px;height:9px;border-radius:3px;margin-right:7px;vertical-align:middle}
   .wk-r{color:var(--dim2);font-size:11px;text-align:right;white-space:nowrap}
   .wk-note{color:var(--dim2);font-size:11px;margin:10px 0 6px}
+
+  @media(max-width:1079px){
+    .wrap{max-width:760px;padding:14px}
+    .dashboard-grid,.dashboard-grid.usage-hidden{grid-template-columns:minmax(0,1fr);grid-template-areas:"tasks" "quota" "usage"}
+    .task-panel{max-height:none;overflow:visible}
+  }
+  @media(max-width:640px){
+    header{flex-wrap:wrap;padding:9px 10px;gap:7px}
+    header .sp{display:block;flex:0 0 100%;height:0;margin:0}
+    header .conn{margin-right:0}
+    .hbtn{flex:1 1 0;min-width:0;margin-left:0;padding:6px 7px}
+    .wrap{padding:10px}
+    .panel,.usage,.mgmt{padding:12px}
+    .quota-metrics{grid-template-columns:1fr}
+    .quota-block{align-items:flex-start;flex-wrap:wrap}
+    .quota-block .reason{width:100%;margin-left:0;text-align:left}
+    .usage .top{align-items:flex-start;flex-wrap:wrap}
+    .usage .rng{width:100%;margin-left:0}
+    .usage .rng button{flex:1}
+    .wk-t{font-size:11px;table-layout:fixed}
+    .wk-t th,.wk-t td{padding:5px 3px;overflow-wrap:anywhere}
+    .wk-t th:first-child,.wk-t td:first-child{width:28%}
+    .wk-t th:last-child,.wk-t td:last-child{display:none}
+    .ulg .n{min-width:70px}
+    .models{margin-left:10px}
+    .model-name{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+    .ulegend .srcs{margin-left:10px}
+    .ulegend .srcs span{max-width:100%;white-space:normal;overflow-wrap:anywhere}
+    .mgmt .add,.newtok .row{flex-wrap:wrap}
+    .mgmt .add input,.newtok code{min-width:0;width:100%}
+  }
 </style>
 </head>
 <body>
@@ -176,15 +235,18 @@
       <h1>AIStatus+</h1>
       <span class="conn" id="conn">连接中…</span>
       <span class="sp"></span>
-      <button class="hbtn" id="usagebtn">用量</button>
+      <button class="hbtn" id="usagebtn">隐藏用量</button>
       <button class="hbtn" id="manage">管理</button>
       <button class="hbtn" id="mode">折叠</button>
       <button class="hbtn" id="logout">退出</button>
     </header>
     <div class="wrap">
       <div class="mgmt" id="mgmt" hidden></div>
-      <div class="usage" id="usage" hidden></div>
-      <div id="list"></div>
+      <main class="dashboard-grid" id="main-grid">
+        <section class="panel task-panel"><h2 class="panel-title">当前任务</h2><div id="list"></div></section>
+        <section class="panel quota-panel"><h2 class="panel-title">配额</h2><div id="quota"></div></section>
+        <section class="usage" id="usage"></section>
+      </main>
     </div>
   </div>
 
@@ -218,8 +280,39 @@ const icon=(cls,g)=>`<span class="status-icon ${esc(cls)}">${g}</span>`;
 function taskRow(t){const tok=(t.tokens!=null)?`<span class="task-tokens">${formatTokens(t.tokens)}</span>`:"";return`<div class="task-row">${icon(t.visible_status,GLYPHS[t.visible_status]||"")}<span class="task-name" title="${esc(t.workspace)}">${esc(t.workspace)}</span><div class="marquee"><span class="marquee-inner">${esc(taskText(t))}</span></div>${tok}<span class="task-time">${formatElapsed(t.elapsed_seconds||0)}</span></div>`;}
 function toolSection(tool,tasks,net,now){const stl=`--accent:${toolAccent(tool.tool_id)}`;const netRow=net!=="ok"?`<div class="task-row">${icon(net==="down"?"net-down":"net-flaky","⇄")}<span class="idle-text">${net==="down"?T.net_down:T.net_flaky}</span></div>`:"";if(tool.quota)return`<section class="tool-section" style="${stl}"><div class="tool-header"><span class="tool-name">${esc(tool.tool_name)}</span><span class="tool-quota-blocked"><span class="quota-icon">◷</span><span class="quota-text">${esc(formatQuotaRow(tool.quota,now))}</span></span></div>${netRow}</section>`;const wn=tool.quota_usage?quotaWarnings(tool.quota_usage,now):[];const wh=wn.length?`<span class="tool-quota-warnings">${wn.map((w,i)=>(i?" / ":"")+esc(w.text)).join("")}</span>`:"";const body=tasks.length?tasks.map(taskRow).join(""):(net==="ok"?`<div class="task-row">${icon("online","")}<span class="idle-text">${T.online}</span></div>`:"");return`<section class="tool-section" style="${stl}"><div class="tool-header"><span class="tool-name">${esc(tool.tool_name)}</span>${wh}</div>${netRow}${body}</section>`;}
 function toolCompact(tool,tasks,net){const b=toolBadge(tasks,net);return`<div class="compact-row" style="--accent:${toolAccent(tool.tool_id)}">${icon(b.cls,b.glyph)}<span class="tool-name">${esc(tool.tool_name)}</span></div>`;}
-function deviceNode(n,now){const tools=n.tools||[],tasks=n.tasks||[],net=n.network||"ok";const byTool=id=>tasks.filter(t=>t.tool_id===id);const body=tools.length?tools.map(tl=>collapsed?toolCompact(tl,byTool(tl.tool_id),net):toolSection(tl,byTool(tl.tool_id),net,now)).join(""):`<div class="tool-section"><span class="idle-text">还没检测到 AI 工具</span></div>`;const del=manageOn?`<span class="x" data-del="${esc(n.id)}" title="删除此电脑">✕</span>`:"";return`<div class="dev"><div class="dev-head"><span class="d ${n.online?'':'off'}"></span><span class="nm">${esc(n.name||n.id)}</span>${n.online?'':'<span class="off">离线</span>'}${del}</div><div class="dev-body">${body}</div></div>`;}
+function stableQuotaLast(tools){const list=Array.isArray(tools)?tools:[];return list.filter(t=>!t?.quota).concat(list.filter(t=>t?.quota));}
+function deviceNode(n,now){const tools=stableQuotaLast(n.tools),tasks=n.tasks||[],net=n.network||"ok";const byTool=id=>tasks.filter(t=>t.tool_id===id);const body=tools.length?tools.map(tl=>collapsed?toolCompact(tl,byTool(tl.tool_id),net):toolSection(tl,byTool(tl.tool_id),net,now)).join(""):`<div class="tool-section"><span class="idle-text">还没检测到 AI 工具</span></div>`;const del=manageOn?`<span class="x" data-del="${esc(n.id)}" title="删除此电脑">✕</span>`:"";return`<div class="dev"><div class="dev-head"><span class="d ${n.online?'':'off'}"></span><span class="nm">${esc(n.name||n.id)}</span>${n.online?'':'<span class="off">离线</span>'}${del}</div><div class="dev-body">${body}</div></div>`;}
 function applyMarquees(){document.querySelectorAll(".marquee").forEach(o=>{const i=o.querySelector(".marquee-inner");if(i&&i.scrollWidth>o.clientWidth+2&&!o.classList.contains("scrolling")){o.classList.add("scrolling");const d=i.cloneNode(true);d.setAttribute("aria-hidden","true");o.appendChild(d);}});}
+
+function aggregateQuota(nodes){
+  const byId=new Map(), blocked=[];
+  const get=(id,name)=>{if(!byId.has(id))byId.set(id,{id,name:name||id,h5:null,week:null,monthTokens:0,hasMonth:false});const x=byId.get(id);if((!x.name||x.name===x.id)&&name)x.name=name;return x;};
+  const takeMax=(slot,pct,reset)=>{if(pct==null||pct==="")return slot;const n=Number(pct);if(!Number.isFinite(n))return slot;const r=Number(reset);if(!slot||n>slot.percent||(n===slot.percent&&Number.isFinite(r)&&r>(slot.reset||0)))return{percent:n,reset:Number.isFinite(r)?r:0};return slot;};
+  (Array.isArray(nodes)?nodes:[]).forEach(node=>{
+    (Array.isArray(node?.tools)?node.tools:[]).forEach(tool=>{
+      const id=String(tool?.tool_id||"");if(!id)return;const row=get(id,tool.tool_name);
+      const q=tool.quota_usage;if(q&&typeof q==="object"){
+        row.h5=takeMax(row.h5,q.h5_used,q.h5_reset);
+        row.week=takeMax(row.week,q.week_used,q.week_reset);
+      }
+      if(tool.quota)blocked.push({id,name:row.name,device:node.name||node.id||"未知电脑",quota:String(tool.quota)});
+    });
+    (Array.isArray(node?.usage?.tools)?node.usage.tools:[]).forEach(tool=>{
+      const id=String(tool?.id||"");if(!id)return;const row=get(id,tool.name);
+      if(tool.m!=null&&tool.m!==""){const m=Number(tool.m);if(Number.isFinite(m)&&m>=0){row.monthTokens+=m;row.hasMonth=true;}}
+    });
+  });
+  return{tools:[...byId.values()].filter(t=>t.h5||t.week||t.hasMonth),blocked};
+}
+function formatQuotaReset(epoch){const n=Number(epoch);if(!(n>0))return"";const d=new Date(n*1000);if(Number.isNaN(d.getTime()))return"";return d.toLocaleString([],{month:"numeric",day:"numeric",hour:"2-digit",minute:"2-digit",hour12:false});}
+function quotaMetric(label,slot){if(!slot)return"";const pct=Math.max(0,Math.min(100,Math.round(slot.percent)));const reset=formatQuotaReset(slot.reset);return`<div class="quota-metric"><span class="label">${esc(label)}</span><span class="value">已用 ${pct}%</span>${reset?`<span class="reset">${esc(reset)} 重置</span>`:""}</div>`;}
+function renderQuota(){
+  const q=aggregateQuota(last.nodes||[]);
+  const toolRows=q.tools.map(t=>{const metrics=quotaMetric("5h 配额",t.h5)+quotaMetric("周配额",t.week)+(t.hasMonth?`<div class="quota-metric"><span class="label">本月 Token</span><span class="value">${formatTokens(t.monthTokens)||0}</span></div>`:"");return`<div class="quota-tool" style="--accent:${toolAccent(t.id)}"><div class="quota-tool-head">${esc(t.name||t.id)}</div><div class="quota-metrics">${metrics}</div></div>`;}).join("");
+  const tools=toolRows?`<div class="quota-list">${toolRows}</div>`:"";
+  const blocks=q.blocked.length?`<div class="quota-blocks"><h4>当前阻断</h4>${q.blocked.map(b=>`<div class="quota-block"><span class="name">${esc(b.name)}</span><span class="device">${esc(b.device)}</span><span class="reason">${esc(formatQuotaRow(b.quota,Date.now()))}</span></div>`).join("")}</div>`:"";
+  $("quota").innerHTML=tools+blocks||`<div class="empty">还没有配额或本月 Token 数据。</div>`;
+}
 
 // ===== 状态机 + API =====
 const $=id=>document.getElementById(id);
@@ -264,7 +357,7 @@ async function login(){
 $("logout").onclick=()=>{ token=""; localStorage.removeItem(KEY); manageOn=false; $("mgmt").hidden=true; $("manage").textContent="管理"; $("msg").textContent=""; $("msg").className="msg"; $("tokin").value=""; setView("auth"); };
 
 // ---- 轮询 ----
-function startPoll(){ stopPoll(); tick(); pollTimer=setInterval(tick,2500); }
+function startPoll(){ stopPoll(); tick(); if(usageOn)loadUsage(); pollTimer=setInterval(tick,2500); }
 function stopPoll(){ if(pollTimer){ clearInterval(pollTimer); pollTimer=null; } }
 async function tick(){
   try{ const r=await api("/api/nodes/summary"); last=await r.json();
@@ -285,6 +378,7 @@ function onboardCard(){
 }
 function renderList(){
   const nodes=last.nodes||[], now=Date.now();
+  renderQuota();
   if(!nodes.length){
     $("list").innerHTML=onboardCard();
     $("obrelay").textContent=location.origin;
@@ -344,35 +438,38 @@ function copy(text,btn){ navigator.clipboard.writeText(text).then(()=>{ const o=
 // ===== token 用量折线 =====
 // 每个 AI 一条线（跨电脑合并，用 AI 自己的品牌色）；线里各台电脑的来源用节点色区分：
 // 图例下方一条堆叠条 = 这段时间的来源占比，悬停某天 = 当天每个 AI 的各电脑拆分。
-let usageOn=false, usageDays=30, usageData=null, usageWeekly=null;
+let usageOn=true, usageDays=30, usageData=null, usageWeekly=null;
 // 节点色：与状态色（绿/黄/红）拉开距离，免得看着像状态
 const NODE_COLORS=["#4aa3ff","#2ee27f","#ffc94d","#9a7cff","#ff8fab","#4dd6c8"];
 const nodeColor=(id,i)=>NODE_COLORS[i%NODE_COLORS.length];
 function niceMax(v){ if(v<=0)return 1; const p=Math.pow(10,Math.floor(Math.log10(v))); const n=v/p; const s=n<=1?1:n<=2?2:n<=5?5:10; return s*p; }
 function shortDay(d){ const p=String(d).split("-"); return p.length===3?(+p[1])+"/"+(+p[2]):d; }
+function usageModels(models){return(Array.isArray(models)?models:[]).map(m=>{const id=String(m?.id||"").trim(),name=String(m?.name||"").trim(),total=Number(m?.total);const label=id.toLowerCase()==="unknown"?"未识别 / 历史":(name&&id&&name!==id?`${name} / ${id}`:(name||id||"未命名模型"));return{label,total};}).filter(m=>Number.isFinite(m.total)&&m.total>0);}
+function renderModelBreakdown(models){const rows=usageModels(models).map(m=>`<div class="model-row"><span class="model-name" title="${esc(m.label)}">${esc(m.label)}</span><span class="model-total">${formatTokens(m.total)}</span></div>`).join("");return rows?`<div class="models"><div class="model-label">模型</div>${rows}</div>`:"";}
 
 $("usagebtn").onclick=async()=>{
   usageOn=!usageOn;
   $("usage").hidden=!usageOn;
-  $("usagebtn").textContent=usageOn?"隐藏用量":"用量";
+  $("main-grid").classList.toggle("usage-hidden",!usageOn);
+  $("usagebtn").textContent=usageOn?"隐藏用量":"显示用量";
   if(usageOn) await loadUsage();
 };
 async function loadUsage(){
-  $("usage").innerHTML=`<div class="top"><h3>token 用量</h3></div><div class="empty">加载中…</div>`;
+  $("usage").innerHTML=`<div class="top"><h3>Token 用量</h3></div><div class="empty">加载中…</div>`;
   try{
     const [rs,rw]=await Promise.all([api("/api/usage/series?days="+usageDays), api("/api/usage/weekly?days="+usageDays)]);
     usageData=await rs.json();
     try{ usageWeekly=await rw.json(); }catch(_){ usageWeekly=null; }
     renderUsage();
   }catch(e){
-    if(e.message!=="401") $("usage").innerHTML=`<div class="top"><h3>token 用量</h3></div><div class="empty">读取失败</div>`;
+    if(e.message!=="401") $("usage").innerHTML=`<div class="top"><h3>Token 用量</h3></div><div class="empty">读取失败</div>`;
   }
 }
 function renderUsage(){
   const u=usageData; if(!u||!u.ok) return;
   const days=u.days||[], tools=u.tools||[], totals=u.totals||[];
   const rng=[7,30,90].map(d=>`<button data-d="${d}" class="${d===usageDays?"on":""}">${d}天</button>`).join("");
-  const head=`<div class="top"><h3>token 用量</h3><span class="sum">${usageDays}天共 ${formatTokens(u.sum||0)}</span><span class="rng">${rng}</span></div>`;
+  const head=`<div class="top"><h3>Token 用量</h3><span class="sum">${usageDays}天共 ${formatTokens(u.sum||0)}</span><span class="rng">${rng}</span></div>`;
 
   if(!tools.length || !(u.sum>0)){
     $("usage").innerHTML=head+`<div class="empty">还没有用量数据。<br/>台账从桌面端升级后开始记，图会一天天长出来。</div>`;
@@ -418,9 +515,10 @@ function renderUsage(){
     const segs=(t.sources||[]).map(s=>({id:s.node,v:(s.points||[]).reduce((a,b)=>a+b,0)}))
       .filter(s=>s.v>0).sort((a,b)=>b.v-a.v);
     const bar=segs.map(s=>`<i style="width:${tot?(100*s.v/tot):0}%;background:${nodeCol[s.id]}" title="${esc(nodeName[s.id])} ${formatTokens(s.v)}"></i>`).join("");
-    const srcs=segs.length>1?`<div class="srcs">${segs.map(s=>`<span><i style="background:${nodeCol[s.id]}"></i>${esc(nodeName[s.id])} ${formatTokens(s.v)}</span>`).join("")}</div>`:"";
+    const models=renderModelBreakdown(t.models);
+    const srcs=segs.length>1?`<div class="srcs"><span class="source-label">电脑来源</span>${segs.map(s=>`<span><i style="background:${nodeCol[s.id]}"></i>${esc(nodeName[s.id])} ${formatTokens(s.v)}</span>`).join("")}</div>`:"";
     return `<div class="ulg"><span class="k" style="background:${c}"></span><span class="n">${esc(t.name||t.id)}</span>
-      <span class="bar">${bar}</span><span class="v">${formatTokens(tot)}</span></div>${srcs}`;
+      <span class="bar">${bar}</span><span class="v">${formatTokens(tot)}</span></div>${models}${srcs}`;
   }).join("");
 
   $("usage").innerHTML=head+svg+`<div class="ulegend">${legend}</div>`+renderWeekly();
@@ -440,7 +538,7 @@ function renderWeekly(){
       <td class="num">${formatTokens(t.used7d)||0}</td><td class="num">${pct}</td>
       <td class="num strong">${ceil}</td><td class="wk-r">${reset}</td></tr>`;
   }).join("");
-  // 滚动7日已用折线（每个模型一条，品牌色）
+  // 滚动7日已用折线（每个 AI 工具一条，品牌色）
   const W=600,H=150,L=44,R=8,TP=10,BT=22, x0=L,x1=W-R,y0=TP,y1=H-BT, n=days.length;
   const px=i=> n<=1?(x0+x1)/2 : x0+(x1-x0)*i/(n-1);
   let mx=1; tools.forEach(t=>(t.series||[]).forEach(v=>{ if(v>mx)mx=v; }));
@@ -450,7 +548,7 @@ function renderWeekly(){
   const lines=tools.map(t=>`<polyline class="uline" points="${(t.series||[]).map((v,i)=>`${px(i)},${py(v)}`).join(" ")}" stroke="${toolAccent(t.id)}"/>`).join("");
   return `<div class="wk">
     <div class="wk-h"><h3>周额度对比</h3><span class="wk-sub">本周已用 · 周% · ≈周额度（反推估算）</span></div>
-    <table class="wk-t"><thead><tr><th>模型</th><th class="num">本周已用</th><th class="num">周%</th><th class="num">≈周额度</th><th></th></tr></thead><tbody>${rows}</tbody></table>
+    <table class="wk-t"><thead><tr><th>AI 工具</th><th class="num">本周已用</th><th class="num">周%</th><th class="num">≈周额度</th><th></th></tr></thead><tbody>${rows}</tbody></table>
     <div class="wk-note">≈周额度 = 本周已用 ÷ 周% 反推，非官方公布值。滚动7日已用趋势：</div>
     <div class="chartbox"><svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">${g}${xt}${lines}</svg></div>
   </div>`;

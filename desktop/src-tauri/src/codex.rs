@@ -221,6 +221,7 @@ fn tool_event(connected: bool) -> IncomingEvent {
         status: None,
         message: None,
         tokens: None,
+        model: None,
         transcript_path: None,
         quota_reset: None,
         timestamp: None,
@@ -245,6 +246,7 @@ fn event(
         status: None,
         message: Some(msg.to_string()),
         tokens: None,
+        model: None,
         // The rollout path lets the store's mtime heartbeat (refresh_liveness) keep a long
         // running turn alive: codex.rs only emits on status change, so without this a turn
         // that runs quietly past RUNNING_STALE_TTL would be misread as "waiting for input".
@@ -334,14 +336,22 @@ fn parse_rate_limits(tail: &[String]) -> Option<QuotaUsage> {
 /// 取 tail 里最后一条 `token_count` 的 `info.total_token_usage.total_tokens`。
 /// 这是**该会话到目前为止的累计值**（不是单次请求），会话内会反复出现且越来越大 ——
 /// 折算成增量是 usage 账本的事，这里只负责把最新的累计值读出来。
-fn parse_total_tokens(tail: &[String]) -> Option<u64> {
-    for line in tail.iter().rev() {
-        if !line.contains("\"total_token_usage\"") {
-            continue;
-        }
+fn parse_total_tokens_model(tail: &[String]) -> Option<(u64, Option<String>)> {
+    let mut current_model = None;
+    let mut latest = None;
+    for line in tail {
         let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
             continue;
         };
+        if v.get("type").and_then(|t| t.as_str()) == Some("turn_context") {
+            current_model = v
+                .get("payload")
+                .and_then(|p| p.get("model"))
+                .and_then(|m| m.as_str())
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+                .map(str::to_string);
+        }
         let total = v
             .get("payload")
             .and_then(|p| p.get("info"))
@@ -349,16 +359,21 @@ fn parse_total_tokens(tail: &[String]) -> Option<u64> {
             .and_then(|i| i.get("total_token_usage"))
             .and_then(|u| u.get("total_tokens"))
             .and_then(|x| x.as_u64());
-        if let Some(t) = total {
-            return Some(t);
+        if let Some(total) = total {
+            latest = Some((total, current_model.clone()));
         }
     }
-    None
+    latest
+}
+
+#[cfg(test)]
+fn parse_total_tokens(tail: &[String]) -> Option<u64> {
+    parse_total_tokens_model(tail).map(|(total, _)| total)
 }
 
 /// 近期活跃的每个 rollout 的会话累计 token。key = rollout 路径（一个会话一个文件，天然是会话 id）。
 /// 不看 turn 是否还在跑：一轮结束后最后那条 token_count 也得收进来。
-fn scan_session_tokens(base: &PathBuf) -> Vec<(String, u64)> {
+fn scan_session_tokens(base: &PathBuf) -> Vec<(String, u64, Option<String>)> {
     let mut out = Vec::new();
     for day in recent_day_dirs(base) {
         let Ok(rd) = fs::read_dir(&day) else {
@@ -372,8 +387,8 @@ fn scan_session_tokens(base: &PathBuf) -> Vec<(String, u64)> {
             if !recently_modified(&path, ACTIVE_WINDOW) {
                 continue;
             }
-            if let Some(total) = parse_total_tokens(&read_tail(&path)) {
-                out.push((path.to_string_lossy().to_string(), total));
+            if let Some((total, model)) = parse_total_tokens_model(&read_tail(&path)) {
+                out.push((path.to_string_lossy().to_string(), total, model));
             }
         }
     }
@@ -458,8 +473,8 @@ pub fn start(store: Arc<Mutex<Store>>) {
                 let totals = scan_session_tokens(&base);
                 if !totals.is_empty() {
                     let mut s = store.lock().unwrap();
-                    for (session, total) in totals {
-                        s.record_tokens("codex", &session, total);
+                    for (session, total, model) in totals {
+                        s.record_tokens_model("codex", &session, total, model.as_deref());
                     }
                 }
             }
@@ -614,6 +629,21 @@ mod tests {
             r#"{"payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":900}}}}"#.to_string(),
         ];
         assert_eq!(parse_total_tokens(&lines), Some(900));
+    }
+
+    #[test]
+    fn parse_total_tokens_uses_latest_applicable_turn_context_model() {
+        let lines = vec![
+            r#"{"type":"turn_context","payload":{"model":"gpt-5.5"}}"#.to_string(),
+            r#"{"payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":100}}}}"#.to_string(),
+            r#"{"type":"turn_context","payload":{"model":"gpt-5.6-sol"}}"#.to_string(),
+            r#"{"payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":900}}}}"#.to_string(),
+            r#"{"type":"turn_context","payload":{"model":"future-model-not-yet-used"}}"#.to_string(),
+        ];
+        assert_eq!(
+            parse_total_tokens_model(&lines),
+            Some((900, Some("gpt-5.6-sol".to_string())))
+        );
     }
 
     #[test]

@@ -96,7 +96,21 @@ function update_json(string $file, callable $fn): bool {
 function usage_valid_month(string $m): bool { return (bool)preg_match('/^\d{4}-\d{2}$/', $m); }
 function usage_valid_day(string $d): bool { return (bool)preg_match('/^\d{4}-\d{2}-\d{2}$/', $d); }
 function usage_valid_id(string $s): bool { return (bool)preg_match('/^[A-Za-z0-9_.\-]{1,64}$/', $s); }
+function usage_valid_model_id(string $s): bool { return (bool)preg_match('/^[A-Za-z0-9_.\-]{1,128}$/', $s); }
 function usage_file(string $dir, string $month): string { return $dir . '/usage-' . $month . '.json'; }
+function usage_models_file(string $dir, string $month): string { return $dir . '/usage-models-' . $month . '.json'; }
+
+/// Return the part of an authoritative legacy tool total not covered by valid model buckets.
+/// An existing `unknown` bucket participates in the known sum, so callers add only this residual.
+function usage_unknown_residual(int $toolTotal, array $models): int {
+    $known = 0;
+    foreach ($models as $modelId => $v) {
+        if (!usage_valid_model_id((string)$modelId)) continue;
+        $tokens = max(0, (int)$v);
+        $known += $tokens;
+    }
+    return max(0, $toolTotal - $known);
+}
 
 /// 把一次上报的 usage 折进台账。返回 false 表示载荷没有可用的 usage（老版本桌面端）。
 function usage_fold(string $dir, string $nodeId, array $body): bool {
@@ -133,6 +147,54 @@ function usage_fold(string $dir, string $nodeId, array $body): bool {
         foreach ($incoming as $id => $d) {
             $prev = (int)($led[$day][$nodeId][$id] ?? 0);
             if ($d > $prev) $led[$day][$nodeId][$id] = $d;   // 取最大值，只增不减
+        }
+        return $led;
+    });
+    return true;
+}
+
+/// Fold optional per-model daily watermarks into a separate ledger, preserving the legacy tool ledger.
+/// Shape: day -> node -> tool -> model -> daily cumulative tokens.
+function usage_models_fold(string $dir, string $nodeId, array $body): bool {
+    $u = $body['usage'] ?? null;
+    if (!is_array($u)) return false;
+    $day = (string)($u['day'] ?? '');
+    $month = (string)($u['month'] ?? '');
+    $tools = $u['tools'] ?? null;
+    if (!usage_valid_day($day) || !usage_valid_month($month) || !is_array($tools)) return false;
+    if (strpos($day, $month) !== 0) return false;
+
+    $incoming = [];
+    foreach ($tools as $t) {
+        if (!is_array($t)) continue;
+        $toolId = (string)($t['id'] ?? '');
+        $models = $t['models'] ?? null;
+        if (!usage_valid_id($toolId) || !is_array($models)) continue;
+        foreach ($models as $m) {
+            if (!is_array($m)) continue;
+            $modelId = (string)($m['id'] ?? '');
+            $d = (int)($m['d'] ?? 0);
+            if (usage_valid_model_id($modelId) && $d > 0) $incoming[$toolId][$modelId] = $d;
+        }
+    }
+    if (!$incoming) return false; // old desktop payloads have no models and remain valid
+
+    $file = usage_models_file($dir, $month);
+    $cur = load_json($file);
+    $need = false;
+    foreach ($incoming as $toolId => $models) {
+        foreach ($models as $modelId => $d) {
+            if ((int)($cur[$day][$nodeId][$toolId][$modelId] ?? 0) < $d) { $need = true; break 2; }
+        }
+    }
+    if (!$need) return true;
+
+    update_json($file, function (array $led) use ($day, $nodeId, $incoming): array {
+        foreach ($incoming as $toolId => $models) {
+            foreach ($models as $modelId => $d) {
+                $prev = (int)($led[$day][$nodeId][$toolId][$modelId] ?? 0);
+                if ($d > $prev) $led[$day][$nodeId][$toolId][$modelId] = $d;
+            }
         }
         return $led;
     });
@@ -235,6 +297,7 @@ if ($method === 'POST' && $path === '/api/node/report') {
     }
     // token 用量入台账（老版本桌面端不带 usage，静默跳过）
     usage_fold($dataDir, $id, $body);
+    usage_models_fold($dataDir, $id, $body);
     usage_quota_fold($dataDir, $id, $body);  // 周额度 % 入历史
     usage_names($dataDir, $id, $body);
     out(200, ['ok' => true, 'id' => $id]);
@@ -288,8 +351,17 @@ if ($method === 'GET' && $path === '/api/usage/series') {
         if (!isset($probe[$m])) { $ledger += $loadMonths([$m => true]); }
     }
 
+    $modelLedger = [];
+    foreach (array_keys($months) as $m) {
+        if (!usage_valid_month($m)) continue;
+        foreach (load_json(usage_models_file($dataDir, $m)) as $day => $byNode) {
+            if (is_array($byNode) && usage_valid_day((string)$day)) $modelLedger[$day] = $byNode;
+        }
+    }
+
     // tool -> node -> day -> tokens
     $series = [];
+    $modelSeries = []; // tool -> model -> node -> day -> tokens
     $nodeIds = [];
     foreach ($dates as $di => $day) {
         foreach (($ledger[$day] ?? []) as $nodeId => $tools) {
@@ -297,6 +369,33 @@ if ($method === 'GET' && $path === '/api/usage/series') {
             $nodeIds[$nodeId] = true;
             foreach ($tools as $toolId => $v) {
                 $series[$toolId][$nodeId][$di] = (int)$v;
+            }
+        }
+        foreach (($modelLedger[$day] ?? []) as $nodeId => $tools) {
+            if (!is_array($tools)) continue;
+            foreach ($tools as $toolId => $models) {
+                if (!is_array($models)) continue;
+                foreach ($models as $modelId => $v) {
+                    if (usage_valid_id((string)$toolId) && usage_valid_model_id((string)$modelId)) {
+                        $modelSeries[$toolId][$modelId][$nodeId][$di] = max(0, (int)$v);
+                    }
+                }
+            }
+        }
+        // Old relay days have only authoritative tool totals. Newer/partial days may have some
+        // model buckets. Fill just the positive per-node/day residual into unknown at read time;
+        // do not rewrite history and do not double-count an existing unknown bucket.
+        foreach (($ledger[$day] ?? []) as $nodeId => $tools) {
+            if (!is_array($tools)) continue;
+            foreach ($tools as $toolId => $toolTotal) {
+                if (!usage_valid_id((string)$toolId)) continue;
+                $models = $modelLedger[$day][$nodeId][$toolId] ?? [];
+                if (!is_array($models)) $models = [];
+                $residual = usage_unknown_residual((int)$toolTotal, $models);
+                if ($residual > 0) {
+                    $prev = (int)($modelSeries[$toolId]['unknown'][$nodeId][$di] ?? 0);
+                    $modelSeries[$toolId]['unknown'][$nodeId][$di] = $prev + $residual;
+                }
             }
         }
     }
@@ -316,12 +415,35 @@ if ($method === 'GET' && $path === '/api/usage/series') {
                 'points' => $line,
             ];
         }
+        $modelsOut = [];
+        foreach (($modelSeries[$toolId] ?? []) as $modelId => $modelByNode) {
+            $modelMerged = array_fill(0, count($dates), 0);
+            $modelSources = [];
+            foreach ($modelByNode as $nodeId => $pts) {
+                $line = array_fill(0, count($dates), 0);
+                foreach ($pts as $di => $v) { $line[$di] = $v; $modelMerged[$di] += $v; }
+                $modelSources[] = [
+                    'node' => $nodeId,
+                    'name' => (string)($names['nodes'][$nodeId] ?? $nodeId),
+                    'points' => $line,
+                ];
+            }
+            $modelsOut[] = [
+                'id' => $modelId,
+                'name' => $modelId,
+                'points' => $modelMerged,
+                'total' => array_sum($modelMerged),
+                'sources' => $modelSources,
+            ];
+        }
+        usort($modelsOut, fn($a, $b) => $b['total'] <=> $a['total']);
         $toolsOut[] = [
             'id' => $toolId,
             'name' => (string)($names['tools'][$toolId] ?? $toolId),
             'points' => $merged,              // 折线：所有电脑合并
             'total' => array_sum($merged),
             'sources' => $srcOut,             // 来源拆分：这条线里各电脑各贡献了多少
+            'models' => $modelsOut,           // optional compatible dimension; tool total remains authoritative
         ];
     }
     // 用量大的排前面

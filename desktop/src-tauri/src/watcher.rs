@@ -201,6 +201,7 @@ fn event(tool_id: &str, connected: bool) -> IncomingEvent {
         status: None,
         message: None,
         tokens: None,
+        model: None,
         transcript_path: None,
         quota_reset: None,
         timestamp: None,
