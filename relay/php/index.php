@@ -164,6 +164,38 @@ function usage_names(string $dir, string $nodeId, array $body): void {
     });
 }
 
+/// 记录每个工具的「周额度已用 %」到按月分片 data/usage-quota-YYYY-MM.json：
+///   { "2026-07-15": { "<node>": { "claude_code": {"p":40,"r":1784...}, "codex": {"p":78,...} } } }
+/// 和 token 一样【取当天最大值】——周 % 在一周内基本单调上升，取 max 抗乱序/重启。
+/// 数据来自上报载荷里 tools[].quota_usage.week_used（Claude 由油猴脚本注入，Codex 本地读到）。
+function usage_quota_fold(string $dir, string $nodeId, array $body): void {
+    $tools = $body['tools'] ?? null;
+    if (!is_array($tools)) return;
+    $day = date('Y-m-d');
+    $month = substr($day, 0, 7);
+    if (!usage_valid_month($month)) return;
+    $incoming = [];
+    foreach ($tools as $t) {
+        if (!is_array($t)) continue;
+        $id = (string)($t['tool_id'] ?? '');
+        if (!usage_valid_id($id)) continue;
+        $qu = $t['quota_usage'] ?? null;
+        if (!is_array($qu)) continue;
+        $p = (float)($qu['week_used'] ?? 0);
+        if ($p <= 0) continue;                 // 没有周额度数据的工具（如 Cursor）不记
+        $incoming[$id] = ['p' => (int)round($p), 'r' => (int)($qu['week_reset'] ?? 0)];
+    }
+    if (!$incoming) return;
+    $file = $dir . '/usage-quota-' . $month . '.json';
+    update_json($file, function (array $led) use ($day, $nodeId, $incoming): array {
+        foreach ($incoming as $id => $v) {
+            $prev = (int)($led[$day][$nodeId][$id]['p'] ?? 0);
+            if ($v['p'] >= $prev) $led[$day][$nodeId][$id] = $v;   // 取最大 %
+        }
+        return $led;
+    });
+}
+
 $token = req_token();
 
 // ---- 看板首页 ----
@@ -203,6 +235,7 @@ if ($method === 'POST' && $path === '/api/node/report') {
     }
     // token 用量入台账（老版本桌面端不带 usage，静默跳过）
     usage_fold($dataDir, $id, $body);
+    usage_quota_fold($dataDir, $id, $body);  // 周额度 % 入历史
     usage_names($dataDir, $id, $body);
     out(200, ['ok' => true, 'id' => $id]);
 }
@@ -306,6 +339,98 @@ if ($method === 'GET' && $path === '/api/usage/series') {
         'totals' => $totals,
         'sum' => array_sum($totals),
     ]);
+}
+
+// ---- 周额度对比（校验 access）----
+// GET /api/usage/weekly —— 每个模型：本周已用 token（精确）+ 周额度 %（Claude/Codex）
+//   + 反推的 ≈周额度上限（used7d ÷ %）。外加每天的「滚动7日已用」序列供折线图。
+// 反推是估算：% 只有 ≥10 才敢除（分母太小会炸），前端标 ≈，不假装精确。
+if ($method === 'GET' && $path === '/api/usage/weekly') {
+    if (!access_ok($cfg, $token)) out(401, ['ok' => false, 'error' => 'unauthorized']);
+    $days = (int)($_GET['days'] ?? 30);
+    if ($days < 8) $days = 8;
+    if ($days > 120) $days = 120;
+
+    // 需要往前多读 6 天，才能给窗口最左那天也算出滚动 7 日
+    $span = $days + 6;
+    $dates = [];
+    for ($i = $span - 1; $i >= 0; $i--) $dates[] = date('Y-m-d', $now - $i * 86400);
+    $months = [];
+    foreach ($dates as $d) $months[substr($d, 0, 7)] = true;
+
+    // 读 token 日账 + 周额度 % 日账（可能跨月）
+    $tok = [];   // day => tool => tokens（跨节点合并）
+    $qpct = [];  // day => tool => 最大 %
+    $qreset = []; // tool => 最新 reset
+    foreach (array_keys($months) as $m) {
+        if (!usage_valid_month($m)) continue;
+        foreach (load_json(usage_file($dataDir, $m)) as $day => $byNode) {
+            if (!is_array($byNode)) continue;
+            foreach ($byNode as $tools) {
+                if (!is_array($tools)) continue;
+                foreach ($tools as $id => $v) $tok[$day][$id] = ($tok[$day][$id] ?? 0) + (int)$v;
+            }
+        }
+        foreach (load_json($dataDir . '/usage-quota-' . $m . '.json') as $day => $byNode) {
+            if (!is_array($byNode)) continue;
+            foreach ($byNode as $tools) {
+                if (!is_array($tools)) continue;
+                foreach ($tools as $id => $q) {
+                    $p = (int)($q['p'] ?? 0);
+                    if ($p > (int)($qpct[$day][$id] ?? 0)) $qpct[$day][$id] = $p;
+                    if ((int)($q['r'] ?? 0) > 0) $qreset[$id] = (int)$q['r'];
+                }
+            }
+        }
+    }
+
+    // 涉及的所有工具
+    $ids = [];
+    foreach ($tok as $day => $t) foreach ($t as $id => $_) $ids[$id] = true;
+    foreach ($qpct as $day => $t) foreach ($t as $id => $_) $ids[$id] = true;
+    $names = load_json($dataDir . '/usage-names.json');
+
+    // 图表窗口（去掉前面多读的 6 天）
+    $chartDays = array_slice($dates, 6);
+    $roll7 = function (string $day, string $id) use ($tok): int {
+        $sum = 0;
+        $t = strtotime($day . ' 00:00:00 UTC');
+        for ($k = 0; $k < 7; $k++) {
+            $d = gmdate('Y-m-d', $t - $k * 86400);
+            $sum += (int)($tok[$d][$id] ?? 0);
+        }
+        return $sum;
+    };
+
+    $toolsOut = [];
+    foreach (array_keys($ids) as $id) {
+        // 本周已用 = 最新一天的滚动 7 日
+        $used7d = $roll7(end($chartDays), $id);
+        // 最新的周 %（往回找最近有值的一天）
+        $wkPct = 0;
+        for ($i = count($dates) - 1; $i >= 0; $i--) {
+            $p = (int)($qpct[$dates[$i]][$id] ?? 0);
+            if ($p > 0) { $wkPct = $p; break; }
+        }
+        $ceiling = ($wkPct >= 10) ? (int)round($used7d / ($wkPct / 100.0)) : null;
+        // 折线：每天的滚动 7 日已用
+        $series = [];
+        foreach ($chartDays as $d) $series[] = $roll7($d, $id);
+        if ($used7d <= 0 && $wkPct <= 0) continue; // 这一周完全没这家的数据就不列
+        $toolsOut[] = [
+            'id' => $id,
+            'name' => (string)($names['tools'][$id] ?? $id),
+            'used7d' => $used7d,
+            'wkPct' => $wkPct,
+            'ceiling' => $ceiling,       // 反推的 ≈周额度，null=无法反推
+            'resetAt' => $qreset[$id] ?? 0,
+            'series' => $series,         // 滚动7日已用，随 chartDays
+        ];
+    }
+    // 反推额度大的排前面，其次按已用
+    usort($toolsOut, fn($a, $b) => ($b['ceiling'] ?? $b['used7d']) <=> ($a['ceiling'] ?? $a['used7d']));
+
+    out(200, ['ok' => true, 'v' => $V, 'days' => $chartDays, 'tools' => $toolsOut]);
 }
 
 // ---- 聚合读取（校验 access）----
