@@ -90,6 +90,60 @@ fn handle(req: &mut Request, store: &Arc<Mutex<Store>>) -> Resp {
                 ),
             }
         }
+        // Claude 计划额度：油猴脚本从 claude.ai 的 /api/organizations/{org}/usage 拿到会话/周的
+        // 使用百分比 + 重置时刻，POST 到这里，写进 claude_code 的 quota_usage（复用 Codex 那套 use:{h5,wk}
+        // 展示通道）。载荷：{"session":{"percent":70,"resetsAt":"<RFC3339>"},"weekly":{...}}
+        (Method::Post, "/api/claude-usage") => {
+            let mut body = String::new();
+            if req.as_reader().read_to_string(&mut body).is_err() {
+                return json_response(400, r#"{"ok":false,"error":"unreadable body"}"#.to_string());
+            }
+            #[derive(serde::Deserialize)]
+            struct Win {
+                #[serde(default)]
+                percent: f64,
+                #[serde(default, rename = "resetsAt")]
+                resets_at: Option<String>,
+            }
+            #[derive(serde::Deserialize)]
+            struct Payload {
+                #[serde(default)]
+                session: Option<Win>,
+                #[serde(default)]
+                weekly: Option<Win>,
+            }
+            // RFC3339 → epoch 秒（前端本地化重置时间用；解析不了给 0）
+            let epoch = |w: &Option<Win>| -> (f64, i64) {
+                match w {
+                    Some(x) => {
+                        let ts = x
+                            .resets_at
+                            .as_deref()
+                            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                            .map(|d| d.timestamp())
+                            .unwrap_or(0);
+                        (x.percent, ts)
+                    }
+                    None => (0.0, 0),
+                }
+            };
+            match serde_json::from_str::<Payload>(&body) {
+                Ok(p) => {
+                    let (h5_used, h5_reset) = epoch(&p.session);
+                    let (week_used, week_reset) = epoch(&p.weekly);
+                    let mut s = store.lock().unwrap();
+                    s.set_quota_usage(
+                        "claude_code",
+                        Some(crate::store::QuotaUsage { h5_used, h5_reset, week_used, week_reset }),
+                    );
+                    json_response(200, r#"{"ok":true}"#.to_string())
+                }
+                Err(e) => json_response(
+                    400,
+                    serde_json::json!({"ok": false, "error": e.to_string()}).to_string(),
+                ),
+            }
+        }
         _ => json_response(404, r#"{"ok":false,"error":"not found"}"#.to_string()),
     }
 }
@@ -161,5 +215,38 @@ mod tests {
             .find(|t| t["id"] == "cursor")
             .expect("cursor 应出现在台账里");
         assert_eq!(cursor["d"], 86_797 + 178_940);
+    }
+
+    #[test]
+    fn claude_usage_endpoint_sets_quota_percentages() {
+        use crate::store::IncomingEvent;
+        let store = Arc::new(Mutex::new(Store::new()));
+        // quota_usage 只在工具存在时才会显现，先让 claude_code 上线
+        store.lock().unwrap().apply(IncomingEvent {
+            tool_id: "claude_code".to_string(),
+            event_type: "tool_connected".to_string(),
+            workspace: None, cwd: None, session_id: Some("s".to_string()), task_id: None,
+            status: None, message: None, tokens: None, transcript_path: None,
+            quota_reset: None, timestamp: Some("2026-07-15T10:00:00+08:00".to_string()),
+        });
+        let port = start(store.clone(), &[7921, 7923, 7927]).expect("bind a test port");
+
+        let body = serde_json::json!({
+            "session": {"percent": 70, "resetsAt": "2026-07-15T17:49:59.862690+00:00"},
+            "weekly":  {"percent": 40, "resetsAt": "2026-07-18T16:59:59.696362+00:00"}
+        })
+        .to_string();
+        let resp = ureq::post(&format!("http://127.0.0.1:{port}/api/claude-usage"))
+            .set("Content-Type", "application/json")
+            .send_string(&body)
+            .expect("POST claude-usage");
+        assert_eq!(resp.status(), 200);
+
+        let tools = store.lock().unwrap().tools_snapshot();
+        let cc = tools.iter().find(|t| t.tool_id == "claude_code").unwrap();
+        let q = cc.quota_usage.as_ref().expect("claude_code 应有 quota_usage");
+        assert_eq!(q.h5_used, 70.0);
+        assert_eq!(q.week_used, 40.0);
+        assert!(q.week_reset > 1_784_000_000, "重置时刻应解析成 epoch 秒");
     }
 }

@@ -303,24 +303,30 @@ fn parse_rate_limits(tail: &[String]) -> Option<QuotaUsage> {
             .get("payload")
             .and_then(|p| p.get("rate_limits"))
             .or_else(|| v.get("rate_limits"))?;
-        let win = |k: &str| -> (f64, i64) {
-            rl.get(k)
-                .map(|w| {
-                    (
-                        w.get("used_percent").and_then(|x| x.as_f64()).unwrap_or(0.0),
-                        w.get("resets_at").and_then(|x| x.as_i64()).unwrap_or(0),
-                    )
-                })
-                .unwrap_or((0.0, 0))
-        };
-        let (h5_used, h5_reset) = win("primary");
-        let (week_used, week_reset) = win("secondary");
-        return Some(QuotaUsage {
-            h5_used,
-            h5_reset,
-            week_used,
-            week_reset,
-        });
+        // 按 window_minutes 归类，不按 primary/secondary 的位置 —— Codex 现在的 primary 常常已经是
+        // 周窗口（window_minutes=10080），位置映射会把「周」错标成「会话」。≤6h 归会话，其余归周。
+        let mut q = QuotaUsage { h5_used: 0.0, h5_reset: 0, week_used: 0.0, week_reset: 0 };
+        for k in ["primary", "secondary"] {
+            let Some(w) = rl.get(k) else { continue };
+            if w.is_null() {
+                continue; // "secondary":null 是显式空值，别让它把另一档覆盖成 0
+            }
+            let used = w.get("used_percent").and_then(|x| x.as_f64()).unwrap_or(0.0);
+            let reset = w.get("resets_at").and_then(|x| x.as_i64()).unwrap_or(0);
+            // 有 window_minutes 就按它分（≤6h=会话）；没有就退回位置（primary=会话，secondary=周）
+            let is_session = match w.get("window_minutes").and_then(|x| x.as_i64()) {
+                Some(m) => m <= 360,
+                None => k == "primary",
+            };
+            if is_session {
+                q.h5_used = used;
+                q.h5_reset = reset;
+            } else {
+                q.week_used = used;
+                q.week_reset = reset;
+            }
+        }
+        return Some(q);
     }
     None
 }
@@ -619,12 +625,13 @@ mod tests {
         assert_eq!(parse_total_tokens(&lines), None);
     }
 
-    /// secondary=null（Codex 现在只剩周限额，5h 那档没了）不能把解析搞崩。
+    /// 真实数据里 primary 的 window_minutes=10080（周），secondary=null。按窗口归类应落到「周」，
+    /// 不是「会话」；且 null 窗口不能把解析搞崩。
     #[test]
-    fn parse_rate_limits_tolerates_a_null_window() {
+    fn parse_rate_limits_classifies_by_window_not_position() {
         let u = parse_rate_limits(&[REAL_TOKEN_COUNT.to_string()]).unwrap();
-        assert_eq!(u.h5_used, 78.0);
-        assert_eq!(u.week_used, 0.0); // secondary=null -> 0，不 panic
+        assert_eq!(u.week_used, 78.0); // primary 是周窗口 -> 归到 week
+        assert_eq!(u.h5_used, 0.0); // 没有 ≤6h 的窗口
     }
 
     #[test]

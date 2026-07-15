@@ -92,7 +92,8 @@ int stPriority(const String& vs){ // 越小越优先（error 最优先）
 #define MAX_TOOLS 6
 #define MAX_TASKS 6
 struct Task { String vs, ws, txt; long sec; long long tok; };
-struct Tool { String name, quota; uint16_t accent; Task tasks[MAX_TASKS]; int taskCount; };
+// wkPct/sesPct：周 / 会话额度已用百分比（0-100）；<0 = 没这个数。wkReset/sesReset = 重置 epoch 秒。
+struct Tool { String name, quota; uint16_t accent; int wkPct, sesPct; long wkReset, sesReset; Task tasks[MAX_TASKS]; int taskCount; };
 struct Node { String name; bool online; String net; Tool tools[MAX_TOOLS]; int toolCount; };
 Node g_nodes[MAX_NODES]; int g_nodeCount=0;
 
@@ -157,12 +158,12 @@ long quotaRemainMin(const String& reset,int& th,int& tmn){
 }
 
 // ===== 渲染项（扁平列表）=====
-enum { K_DEV, K_TOOL, K_TASK, K_IDLE, K_QUOTA, K_COMPACT, K_NET, K_GAP };
+enum { K_DEV, K_TOOL, K_TASK, K_IDLE, K_QUOTA, K_COMPACT, K_NET, K_GAP, K_GAUGE };
 #define MAX_ITEMS 140
-struct Item { uint8_t kind; String a,b,c; uint16_t color; uint16_t accent; uint8_t dot; bool online; };
+struct Item { uint8_t kind; String a,b,c; uint16_t color; uint16_t accent; uint8_t dot; int pct; bool online; };
 Item g_items[MAX_ITEMS]; int g_itemCount=0;
-void addItem(uint8_t k,const String&a,const String&b,const String&c,uint16_t col,bool on,uint8_t dot=0,uint16_t acc=0){
-  if(g_itemCount>=MAX_ITEMS)return; Item&it=g_items[g_itemCount++]; it.kind=k; it.a=a; it.b=b; it.c=c; it.color=col; it.accent=acc; it.dot=dot; it.online=on;
+void addItem(uint8_t k,const String&a,const String&b,const String&c,uint16_t col,bool on,uint8_t dot=0,uint16_t acc=0,int pct=-1){
+  if(g_itemCount>=MAX_ITEMS)return; Item&it=g_items[g_itemCount++]; it.kind=k; it.a=a; it.b=b; it.c=c; it.color=col; it.accent=acc; it.dot=dot; it.pct=pct; it.online=on;
 }
 
 // 月用量能上到十亿级，所以要 b 这一档，且全程 long long（32 位 long 会溢出）
@@ -176,6 +177,23 @@ String fmtTokens(long long tok){
 }
 String fmtElapsed(long s){ long h=s/3600,m=(s%3600)/60,ss=s%60; char b[16]; if(h>0)snprintf(b,sizeof(b),"%ld:%02ld:%02ld",h,m,ss); else snprintf(b,sizeof(b),"%02ld:%02ld",m,ss); return String(b); }
 String fmtMeta(const Task& tk){ String r; String tt=fmtTokens(tk.tok); if(tt.length())r+=tt+" "; r+=fmtElapsed(tk.sec); return r; }
+
+// 额度重置时刻 → 短文本。会话（几小时内）显示 HH:MM；周额度显示「周X HH:MM」。需 NTP 对上。
+String fmtReset(long epoch, bool weekly){
+  if(epoch<=0 || time(nullptr)<=1700000000) return "";
+  time_t t=(time_t)epoch; struct tm lt; localtime_r(&t,&lt);
+  char b[24];
+  if(weekly){ static const char* wd[]={"日","一","二","三","四","五","六"}; snprintf(b,sizeof(b),"周%s %02d:%02d",wd[lt.tm_wday%7],lt.tm_hour,lt.tm_min); }
+  else snprintf(b,sizeof(b),"%02d:%02d",lt.tm_hour,lt.tm_min);
+  return String(b);
+}
+// 额度水位条颜色：越满越警觉。<70 安静，70-89 提醒，>=90 红。
+uint16_t gaugeColor(int pct){ if(pct>=90)return C_RED; if(pct>=70)return C_YELLOW; return C_GREEN; }
+// 在工具名下追加额度水位行（周 / 会话，各一条），供 buildItems 复用
+void addGauges(Tool& tl, uint16_t acc){
+  if(tl.wkPct>=0)  addItem(K_GAUGE, "周",   fmtReset(tl.wkReset,true),  "", gaugeColor(tl.wkPct),  true, 0, acc, tl.wkPct);
+  if(tl.sesPct>=0) addItem(K_GAUGE, "会话", fmtReset(tl.sesReset,false), "", gaugeColor(tl.sesPct), true, 0, acc, tl.sesPct);
+}
 
 bool g_collapsed=false;
 bool g_hasQuota=false;   // 画面上有配额行 → 需要按秒重画让倒计时走字
@@ -209,8 +227,10 @@ void buildItems(){
           else    snprintf(b,sizeof(b),"剩 %ldm · %02d:%02d",m,th,tmn);
           addItem(K_QUOTA, tl.name, String(b), "", C_RED, true, 1, acc);
         }
+        addGauges(tl, acc);
       } else {
         addItem(K_TOOL, tl.name, "", "", acc, true, 0, acc);
+        addGauges(tl, acc);
         if(tl.taskCount==0){ addItem(K_IDLE, "", "空闲", "", C_GREEN, true, 2, acc); }
         else for(int k=0;k<tl.taskCount;k++){ Task& tk=tl.tasks[k]; addItem(K_TASK, tk.ws, tk.txt, fmtMeta(tk), statusColor(tk.vs), true, statusDot(tk.vs), acc); }
       }
@@ -233,7 +253,8 @@ int tokH(){ return 24 + tokRows()*TOK_ROW_H + 6; }
 int tokTop(){ return 320 - tokH(); }
 int bodyH(){ return tokTop() - BODY_TOP; }
 
-int rowH(uint8_t kind){ return kind==K_GAP ? GAP_H : LINE_H; }
+const int GAUGE_H=16;   // 额度水位行比普通行矮一点，两条也不占太多地方
+int rowH(uint8_t kind){ if(kind==K_GAP)return GAP_H; if(kind==K_GAUGE)return GAUGE_H; return LINE_H; }
 int g_scroll=0; String lastSig="", lastScreen="";
 
 // 最大滚动位置 = 从末尾往回塞、刚好还能装满一屏的那个起始项
@@ -281,6 +302,18 @@ void drawRow(const Item& it,int y){
     case K_QUOTA:{ rail(y,it.accent); marker(34,y+11,it.color,it.dot);
       lcd.setTextColor(C_FG,C_BG); lcd.setCursor(46,y+3); lcd.print(clipW(it.a,80));
       lcd.setTextColor(it.color,C_BG); lcd.setCursor(240-8-textW(it.b),y+3); lcd.print(it.b); break; }
+    // 额度水位行：品牌色轨 + 「周/会话」标签 + 占比条（颜色随满度）+ % + 重置时刻
+    case K_GAUGE:{ if(it.accent) lcd.fillRect(3,y,3,GAUGE_H,it.accent);
+      lcd.setTextColor(C_DIM2,C_BG); lcd.setCursor(14,y+1); lcd.print(it.a);
+      const int bx=48, bw=64, by=y+5;
+      lcd.drawRect(bx,by,bw,6,C_HAIR);
+      int w=(bw-2)*it.pct/100; if(it.pct>0 && w<1)w=1; if(w>bw-2)w=bw-2;
+      if(w>0) lcd.fillRect(bx+1,by+1,w,4,it.color);
+      char pb[8]; snprintf(pb,sizeof(pb),"%d%%",it.pct);
+      lcd.setTextColor(C_FG,C_BG); lcd.setCursor(bx+bw+6,y+1); lcd.print(pb);
+      int pctEnd=bx+bw+6+textW(pb);
+      if(it.b.length()){ int rx=240-8-textW(it.b); if(rx>pctEnd+6){ lcd.setTextColor(C_DIM2,C_BG); lcd.setCursor(rx,y+1); lcd.print(it.b); } }
+      break; }
   }
 }
 void drawBody(){
@@ -359,6 +392,16 @@ bool parseNodes(const String& payload){
       if(nd.toolCount>=MAX_TOOLS) break;
       Tool& tl=nd.tools[nd.toolCount]; tl.name=(const char*)(t["tool_name"]|"tool"); tl.quota=(const char*)(t["quota"]|""); tl.taskCount=0;
       String tid=(const char*)(t["tool_id"]|""); tl.accent=accentFor(tid);
+      // 额度水位（周 / 会话已用 %）：Codex 来自本地 rollout，Claude 来自油猴脚本推的 claude.ai usage
+      tl.wkPct=-1; tl.sesPct=-1; tl.wkReset=0; tl.sesReset=0;
+      JsonObject qu=t["quota_usage"];
+      if(!qu.isNull()){
+        if((double)(qu["week_used"]|(-1.0)) >= 0){ tl.wkPct=(int)((double)(qu["week_used"]|0.0)+0.5); tl.wkReset=qu["week_reset"]|0; }
+        if((double)(qu["h5_used"]|(-1.0)) >= 0){ tl.sesPct=(int)((double)(qu["h5_used"]|0.0)+0.5); tl.sesReset=qu["h5_reset"]|0; }
+        // 全 0 视作「没这个数」，别画一条空条
+        if(tl.wkPct==0 && tl.wkReset==0) tl.wkPct=-1;
+        if(tl.sesPct==0 && tl.sesReset==0) tl.sesPct=-1;
+      }
       // 先按 tool_id 占个位，好让下面的 usage 有个像样的显示名（报不出 token 的会停在 known=false）
       int ui=findUse(tid); if(ui<0) ui=addUse(tid);
       if(ui>=0) g_use[ui].name=tl.name;
@@ -407,7 +450,7 @@ bool fetchAndParse(int& httpCode){
 
 String buildSig(){
   String s;
-  for(int i=0;i<g_nodeCount;i++){ Node&nd=g_nodes[i]; s+=nd.name; s+=nd.online?"1":"0"; s+=nd.net; s+="|"; for(int t=0;t<nd.toolCount;t++){ Tool&tl=nd.tools[t]; s+=tl.name; s+=tl.quota; s+=":"; for(int k=0;k<tl.taskCount;k++){ s+=tl.tasks[k].vs; s+=tl.tasks[k].ws; s+=tl.tasks[k].txt; s+=";"; } s+="#"; } }
+  for(int i=0;i<g_nodeCount;i++){ Node&nd=g_nodes[i]; s+=nd.name; s+=nd.online?"1":"0"; s+=nd.net; s+="|"; for(int t=0;t<nd.toolCount;t++){ Tool&tl=nd.tools[t]; s+=tl.name; s+=tl.quota; s+="w"; s+=tl.wkPct; s+="s"; s+=tl.sesPct; s+=":"; for(int k=0;k<tl.taskCount;k++){ s+=tl.tasks[k].vs; s+=tl.tasks[k].ws; s+=tl.tasks[k].txt; s+=";"; } s+="#"; } }
   // 用量变了也要重画下半屏。只比显示出来的精度（fmtTokens），不然每几个 token 就整屏重绘一次。
   s+="U"; s+=fmtTokens(g_dayTotal); s+="/"; s+=fmtTokens(g_monTotal);
   for(int i=0;i<g_useCount;i++){ s+=g_use[i].id; s+=fmtTokens(g_use[i].m); s+=","; }
