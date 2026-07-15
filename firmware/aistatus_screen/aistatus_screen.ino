@@ -93,9 +93,10 @@ int stPriority(const String& vs){ // 越小越优先（error 最优先）
 #define MAX_TASKS 6
 struct Task { String vs, ws, txt; long sec; long long tok; };
 // wkPct/sesPct：周 / 会话额度已用百分比（0-100）；<0 = 没这个数。wkReset/sesReset = 重置 epoch 秒。
-struct Tool { String name, quota; uint16_t accent; int wkPct, sesPct; long wkReset, sesReset; Task tasks[MAX_TASKS]; int taskCount; };
+struct Tool { String id, name, quota; uint16_t accent; int wkPct, sesPct; long wkReset, sesReset; Task tasks[MAX_TASKS]; int taskCount; };
 struct Node { String name; bool online; String net; Tool tools[MAX_TOOLS]; int toolCount; };
 Node g_nodes[MAX_NODES]; int g_nodeCount=0;
+String g_claudeQuota;   // 在线节点聚合出的唯一 Claude 配额状态
 
 // ===== token 用量（下半屏）=====
 // 桌面端按自然日/自然月累计后上报；这里把所有电脑的同一个 AI 加在一起 —— 要的是「我一共烧了多少」。
@@ -118,6 +119,7 @@ String clipW(const String& s,int px){ if(px<=0)return ""; int w=0,i=0; while(i<(
 // ===== 配额倒计时 =====
 // quota = "session|9:30pm" / "weekly|Monday 9am" / "quota|"，取 '|' 之后的恢复时刻。
 String quotaReset(const String& q){ int i=q.indexOf('|'); return i>=0? q.substring(i+1) : q; }
+bool hasQuotaResetHint(const String& q){ int i=q.indexOf('|'); if(i<0)return false; String r=q.substring(i+1); r.trim(); return r.length()>0; }
 
 // "9:30pm" / "3pm" / "15:40" -> 时/分；"Monday 9am" 这类无法定位到今天的返回 false。
 bool parseClock(const String& s0,int& h,int& m){
@@ -162,8 +164,25 @@ enum { K_DEV, K_TOOL, K_TASK, K_IDLE, K_QUOTA, K_COMPACT, K_NET, K_GAP, K_GAUGE 
 #define MAX_ITEMS 140
 struct Item { uint8_t kind; String a,b,c; uint16_t color; uint16_t accent; uint8_t dot; int pct; bool online; };
 Item g_items[MAX_ITEMS]; int g_itemCount=0;
+Item g_claudeQuotaItem; bool g_hasClaudeQuota=false;
 void addItem(uint8_t k,const String&a,const String&b,const String&c,uint16_t col,bool on,uint8_t dot=0,uint16_t acc=0,int pct=-1){
   if(g_itemCount>=MAX_ITEMS)return; Item&it=g_items[g_itemCount++]; it.kind=k; it.a=a; it.b=b; it.c=c; it.color=col; it.accent=acc; it.dot=dot; it.pct=pct; it.online=on;
+}
+
+void formatQuotaItem(Item& it,const String& name,const String& quota,uint16_t acc){
+  it.kind=K_QUOTA; it.a=name; it.c=""; it.accent=acc; it.pct=-1; it.online=true;
+  String rs=quotaReset(quota);
+  int th=0,tmn=0; long rem=quotaRemainMin(rs,th,tmn);
+  if(rem<0){
+    it.b=rs.length()?rs:String("配额耗尽"); it.color=C_RED; it.dot=1;
+  } else if(rem==0){
+    it.b="配额已恢复"; it.color=C_GREEN; it.dot=2;
+  } else {
+    char b[40]; long h=rem/60, m=rem%60;
+    if(h>0) snprintf(b,sizeof(b),"剩 %ldh%02ldm · %02d:%02d",h,m,th,tmn);
+    else    snprintf(b,sizeof(b),"剩 %ldm · %02d:%02d",m,th,tmn);
+    it.b=String(b); it.color=C_RED; it.dot=1;
+  }
 }
 
 // 月用量能上到十亿级，所以要 b 这一档，且全程 long long（32 位 long 会溢出）
@@ -198,7 +217,10 @@ void addGauges(Tool& tl, uint16_t acc){
 bool g_collapsed=false;
 bool g_hasQuota=false;   // 画面上有配额行 → 需要按秒重画让倒计时走字
 void buildItems(){
-  g_itemCount=0; g_hasQuota=false;
+  g_itemCount=0;
+  g_hasClaudeQuota=g_claudeQuota.length()>0;
+  g_hasQuota=g_hasClaudeQuota;
+  if(g_hasClaudeQuota) formatQuotaItem(g_claudeQuotaItem,"Claude",g_claudeQuota,C_ACC_CLA);
   for(int i=0;i<g_nodeCount;i++){
     Node& nd=g_nodes[i];
     if(i>0) addItem(K_GAP,"","","",0,true);   // 设备之间留白，别糊成一坨
@@ -207,26 +229,18 @@ void buildItems(){
     else if(nd.net=="flaky") addItem(K_NET,"网络抖动","","",C_RED,true,1);
     for(int t=0;t<nd.toolCount;t++){
       Tool& tl=nd.tools[t];
+      bool isClaude=tl.id=="claude_code";
+      if(isClaude && g_hasClaudeQuota) continue;  // 配额状态统一显示时，设备内完整/折叠视图都不重复 Claude
       uint16_t acc=tl.accent;            // 该 AI 的品牌色，贯穿它名下的每一行
       if(g_collapsed){
         String cnt = tl.taskCount>0 ? String(tl.taskCount)+" 任务" : String("");
         String ws=""; int bp=99; for(int k=0;k<tl.taskCount;k++){int p=stPriority(tl.tasks[k].vs); if(p<bp){bp=p; ws=tl.tasks[k].vs;}}
         if(!ws.length()) ws="idle";
         addItem(K_COMPACT, tl.name, cnt, "", statusColor(ws), true, statusDot(ws), acc);
-      } else if(tl.quota.length()>0){
+      } else if(!isClaude && tl.quota.length()>0){
         g_hasQuota=true;
-        String rs=quotaReset(tl.quota);
-        int th=0,tmn=0; long rem=quotaRemainMin(rs,th,tmn);
-        if(rem<0){                       // 算不出倒计时：原样显示恢复时刻
-          addItem(K_QUOTA, tl.name, rs.length()?rs:String("配额耗尽"), "", C_RED, true, 1, acc);
-        } else if(rem==0){               // 倒计时走完：本地先转绿，中转随后会放掉 paused
-          addItem(K_QUOTA, tl.name, "配额已恢复", "", C_GREEN, true, 2, acc);
-        } else {
-          char b[40]; long h=rem/60, m=rem%60;
-          if(h>0) snprintf(b,sizeof(b),"剩 %ldh%02ldm · %02d:%02d",h,m,th,tmn);
-          else    snprintf(b,sizeof(b),"剩 %ldm · %02d:%02d",m,th,tmn);
-          addItem(K_QUOTA, tl.name, String(b), "", C_RED, true, 1, acc);
-        }
+        Item qi; formatQuotaItem(qi,tl.name,tl.quota,acc);
+        addItem(K_QUOTA,qi.a,qi.b,qi.c,qi.color,qi.online,qi.dot,qi.accent);
         addGauges(tl, acc);
       } else {
         addItem(K_TOOL, tl.name, "", "", acc, true, 0, acc);
@@ -251,7 +265,9 @@ int tokRows(){ int n=0; for(int i=0;i<g_useCount && n<TOK_MAX_ROWS;i++) if(g_use
 // 面板高度 = 分隔线 + 标题行 + 实际行数；一个都没有时只留标题（还没记到用量的头几天）
 int tokH(){ return 24 + tokRows()*TOK_ROW_H + 6; }
 int tokTop(){ return 320 - tokH(); }
-int bodyH(){ return tokTop() - BODY_TOP; }
+int globalQuotaH(){ return g_hasClaudeQuota ? LINE_H : 0; }
+int globalQuotaTop(){ return tokTop() - globalQuotaH(); }
+int bodyH(){ return globalQuotaTop() - BODY_TOP; }
 
 const int GAUGE_H=16;   // 额度水位行比普通行矮一点，两条也不占太多地方
 int rowH(uint8_t kind){ if(kind==K_GAP)return GAP_H; if(kind==K_GAUGE)return GAUGE_H; return LINE_H; }
@@ -317,11 +333,18 @@ void drawRow(const Item& it,int y){
   }
 }
 void drawBody(){
-  int top=tokTop();
+  int top=globalQuotaTop();
   lcd.fillRect(0,BODY_TOP,240,top-BODY_TOP,C_BG);
   if(g_itemCount==0){ lcd.setTextColor(C_DIM,C_BG); lcd.setCursor(20,BODY_TOP+60); lcd.print("还没有电脑上报"); return; }
   int y=BODY_TOP;
   for(int i=g_scroll;i<g_itemCount;i++){ int h=rowH(g_items[i].kind); if(y+h>top) break; drawRow(g_items[i],y); y+=h; }
+}
+
+void drawGlobalClaudeQuota(){
+  if(!g_hasClaudeQuota) return;
+  int top=globalQuotaTop();
+  lcd.fillRect(0,top,240,LINE_H,C_BG);
+  drawRow(g_claudeQuotaItem,top);
 }
 
 // ===== 下半屏：token 用量 =====
@@ -363,7 +386,7 @@ void drawTokens(){
     r++;
   }
 }
-void drawAll(){ lcd.fillScreen(C_BG); drawHeader(); drawBody(); drawTokens(); lastScreen="VIEW"; }
+void drawAll(){ lcd.fillScreen(C_BG); drawHeader(); drawBody(); drawGlobalClaudeQuota(); drawTokens(); lastScreen="VIEW"; }
 void drawMsg(const String& title,const String& msg,uint16_t col){ lcd.fillScreen(C_BG);
   lcd.setTextColor(C_DIM2,C_BG); lcd.setCursor(8,9); lcd.print("AISTATUS+"); lcd.drawFastHLine(0,HEAD_H-1,240,C_HAIR);
   lcd.setTextColor(C_FG,C_BG); lcd.setCursor(12,80); lcd.print(title); lcd.setTextColor(col,C_BG); lcd.setCursor(12,104); lcd.print(msg); }
@@ -382,7 +405,7 @@ void connectWiFi(){
 bool parseNodes(const String& payload){
   JsonDocument doc; if(deserializeJson(doc,payload)) return false;
   if(!(doc["ok"]|false)) return false;
-  g_nodeCount=0; g_useCount=0; g_dayTotal=0; g_monTotal=0;
+  g_nodeCount=0; g_useCount=0; g_dayTotal=0; g_monTotal=0; g_claudeQuota="";
   for(JsonObject n : doc["nodes"].as<JsonArray>()){
     if(g_nodeCount>=MAX_NODES) break;
     Node& nd=g_nodes[g_nodeCount];
@@ -390,8 +413,11 @@ bool parseNodes(const String& payload){
     JsonArray tasksArr=n["tasks"].as<JsonArray>();
     for(JsonObject t : n["tools"].as<JsonArray>()){
       if(nd.toolCount>=MAX_TOOLS) break;
-      Tool& tl=nd.tools[nd.toolCount]; tl.name=(const char*)(t["tool_name"]|"tool"); tl.quota=(const char*)(t["quota"]|""); tl.taskCount=0;
-      String tid=(const char*)(t["tool_id"]|""); tl.accent=accentFor(tid);
+      Tool& tl=nd.tools[nd.toolCount]; tl.id=(const char*)(t["tool_id"]|""); tl.name=(const char*)(t["tool_name"]|"tool"); tl.quota=(const char*)(t["quota"]|""); tl.taskCount=0;
+      String tid=tl.id; tl.accent=accentFor(tid);
+      if(nd.online && tid=="claude_code" && tl.quota.length()>0){
+        if(!g_claudeQuota.length() || (!hasQuotaResetHint(g_claudeQuota) && hasQuotaResetHint(tl.quota))) g_claudeQuota=tl.quota;
+      }
       // 额度水位（周 / 会话已用 %）：Codex 来自本地 rollout，Claude 来自油猴脚本推的 claude.ai usage
       tl.wkPct=-1; tl.sesPct=-1; tl.wkReset=0; tl.sesReset=0;
       JsonObject qu=t["quota_usage"];
@@ -454,6 +480,7 @@ String buildSig(){
   // 用量变了也要重画下半屏。只比显示出来的精度（fmtTokens），不然每几个 token 就整屏重绘一次。
   s+="U"; s+=fmtTokens(g_dayTotal); s+="/"; s+=fmtTokens(g_monTotal);
   for(int i=0;i<g_useCount;i++){ s+=g_use[i].id; s+=fmtTokens(g_use[i].m); s+=","; }
+  s+="Q"; s+=g_claudeQuota;
   return s;
 }
 
@@ -512,6 +539,6 @@ void loop(){
   // 配额倒计时要自己走字（服务端载荷不变，签名不会变），到点自动转绿。
   // 只在真有配额行时才动，且 30s 一次 —— 屏幕必须是静的，除非内容真的变了。
   static unsigned long lastCd=0;
-  if(g_hasQuota && now-lastCd>=30000){ lastCd=now; refreshItems(); drawBody(); }
+  if(g_hasQuota && now-lastCd>=30000){ lastCd=now; refreshItems(); drawBody(); drawGlobalClaudeQuota(); }
   // 不做自动轮滚：画面自己往下挪 = 乱跳。装不下时用 K1/K2 手动翻。
 }
