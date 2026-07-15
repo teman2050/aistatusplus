@@ -62,6 +62,34 @@ fn handle(req: &mut Request, store: &Arc<Mutex<Store>>) -> Resp {
                 serde_json::json!({"tasks": s.tasks_snapshot(now)}).to_string(),
             )
         }
+        // Cursor 云用量：油猴脚本在 cursor.com 页面里用你的登录态拉到按次 token 事件，POST 到这里
+        // （只监听 127.0.0.1，loopback 内、非敏感 token 计数，无需鉴权）。载荷：
+        //   {"events":[{"ts":<毫秒>,"input":N,"output":N,"cacheRead":N,"cacheWrite":N}, ...]}
+        // 折成 cursor 的今日/本月用量（覆盖式，见 usage::apply_cursor_events）。
+        (Method::Post, "/api/cursor-usage") => {
+            let mut body = String::new();
+            if req.as_reader().read_to_string(&mut body).is_err() {
+                return json_response(400, r#"{"ok":false,"error":"unreadable body"}"#.to_string());
+            }
+            #[derive(serde::Deserialize)]
+            struct Payload {
+                #[serde(default)]
+                events: Vec<crate::usage::CursorEvent>,
+            }
+            match serde_json::from_str::<Payload>(&body) {
+                Ok(p) => {
+                    let mut s = store.lock().unwrap();
+                    s.usage.apply_cursor_events(&p.events);
+                    let snap = s.usage.snapshot();
+                    s.usage.maybe_save();
+                    json_response(200, serde_json::json!({"ok": true, "usage": snap}).to_string())
+                }
+                Err(e) => json_response(
+                    400,
+                    serde_json::json!({"ok": false, "error": e.to_string()}).to_string(),
+                ),
+            }
+        }
         _ => json_response(404, r#"{"ok":false,"error":"not found"}"#.to_string()),
     }
 }
@@ -89,4 +117,49 @@ pub fn start(store: Arc<Mutex<Store>>, ports: &[u16]) -> Option<u16> {
     }
     eprintln!("[ai-status] API server: no free port among {ports:?}");
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cursor_usage_endpoint_folds_into_the_ledger() {
+        let store = Arc::new(Mutex::new(Store::new()));
+        let port = start(store.clone(), &[7911, 7913, 7917]).expect("bind a test port");
+
+        // 今天 12:00 的本地毫秒时间戳（和油猴脚本发来的形状一致）
+        use chrono::{Datelike, Local, TimeZone};
+        let n = Local::now();
+        let ts = Local
+            .with_ymd_and_hms(n.year(), n.month(), n.day(), 12, 0, 0)
+            .single()
+            .unwrap()
+            .timestamp_millis();
+        let body = serde_json::json!({
+            "events": [
+                {"ts": ts, "input": 33167, "output": 638, "cacheRead": 52992, "cacheWrite": 0},
+                {"ts": ts, "input": 172850, "output": 74, "cacheRead": 6016, "cacheWrite": 0},
+            ]
+        })
+        .to_string();
+
+        let resp = ureq::post(&format!("http://127.0.0.1:{port}/api/cursor-usage"))
+            .set("Content-Type", "application/json")
+            .send_string(&body)
+            .expect("POST cursor-usage");
+        assert_eq!(resp.status(), 200);
+        let v: serde_json::Value = serde_json::from_str(&resp.into_string().unwrap()).unwrap();
+        assert_eq!(v["ok"], true);
+
+        // 台账里 cursor 的今日用量 = 两条之和（86797 + 178940）
+        let snap = store.lock().unwrap().usage.snapshot();
+        let cursor = snap["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["id"] == "cursor")
+            .expect("cursor 应出现在台账里");
+        assert_eq!(cursor["d"], 86_797 + 178_940);
+    }
 }

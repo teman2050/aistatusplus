@@ -7,7 +7,7 @@
 //!
 //! 新工具接入不用改这里：adapter 只要在事件里带上 `tokens` + `session_id`，就自动进这套累加。
 
-use chrono::Local;
+use chrono::{Local, TimeZone};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
@@ -64,6 +64,38 @@ fn today() -> (String, String) {
         n.format("%Y-%m-%d").to_string(),
         n.format("%Y-%m").to_string(),
     )
+}
+
+/// 毫秒时间戳 → 本地时区的 (日, 月) 字符串。台账按自然日/月归桶，Cursor 事件也得用本地日期，
+/// 否则和 Claude/Codex 的口径以及跨午夜的归日会对不上。
+fn local_day_month(ts_ms: i64) -> (String, String) {
+    match Local.timestamp_millis_opt(ts_ms).single() {
+        Some(dt) => (
+            dt.format("%Y-%m-%d").to_string(),
+            dt.format("%Y-%m").to_string(),
+        ),
+        None => (String::new(), String::new()),
+    }
+}
+
+/// Cursor 云用量的一条按次记录里，我们关心的 token 分项。
+#[derive(Deserialize, Clone, Debug)]
+pub struct CursorEvent {
+    #[serde(rename = "ts")]
+    pub ts_ms: i64,
+    #[serde(default)]
+    pub input: u64,
+    #[serde(default)]
+    pub output: u64,
+    #[serde(default, rename = "cacheRead")]
+    pub cache_read: u64,
+    #[serde(default, rename = "cacheWrite")]
+    pub cache_write: u64,
+}
+impl CursorEvent {
+    pub fn tokens(&self) -> u64 {
+        self.input + self.output + self.cache_read + self.cache_write
+    }
 }
 
 impl Usage {
@@ -126,6 +158,46 @@ impl Usage {
         if changed {
             self.dirty = true;
         }
+    }
+
+    /// 权威地设定某工具的今日/本月用量（覆盖，不累加）。
+    ///
+    /// 给 Cursor 这类【云端有完整账、本地读不到】的工具用：数据从 cursor.com 的用量接口拉来，
+    /// 本身就是每次请求的真实 token（不是会话累计值），所以走这条覆盖式路径，而不是 record()
+    /// 那套「会话水位算增量」的逻辑——两者混用会重复计数。0 表示今天/本月还没有用量，清掉。
+    pub fn set_external(&mut self, tool_id: &str, day_total: u64, month_total: u64) {
+        self.roll();
+        if day_total > 0 {
+            self.day_tokens.insert(tool_id.to_string(), day_total);
+        } else {
+            self.day_tokens.remove(tool_id);
+        }
+        if month_total > 0 {
+            self.month_tokens.insert(tool_id.to_string(), month_total);
+        } else {
+            self.month_tokens.remove(tool_id);
+        }
+        self.dirty = true;
+    }
+
+    /// 把一批 Cursor 用量事件折进台账。events 是 cursor.com/api/dashboard/get-filtered-usage-events
+    /// 返回的按次记录，每条的 token = input+output+cacheRead+cacheWrite（与网页 Tokens 列一致，
+    /// 已用真实数据核对：33167+638+52992=86797≈网页的 8.7万）。按事件时间戳的本地日期归日。
+    pub fn apply_cursor_events(&mut self, events: &[CursorEvent]) {
+        self.roll();
+        let mut day_total = 0u64;
+        let mut month_total = 0u64;
+        for e in events {
+            let (d, m) = local_day_month(e.ts_ms);
+            let tok = e.tokens();
+            if m == self.month {
+                month_total += tok;
+                if d == self.day {
+                    day_total += tok;
+                }
+            }
+        }
+        self.set_external("cursor", day_total, month_total);
     }
 
     /// 上报/展示用：每个工具的今日与本月用量。按 id 排序，输出稳定（签名比对靠它）。
@@ -192,6 +264,78 @@ mod tests {
 
     fn day_of(u: &Usage, tool: &str) -> u64 {
         u.day_tokens.get(tool).copied().unwrap_or(0)
+    }
+
+    fn ev(ts_ms: i64, input: u64, output: u64, cache_read: u64) -> CursorEvent {
+        CursorEvent { ts_ms, input, output, cache_read, cache_write: 0 }
+    }
+
+    // 今天 12:00 的本地毫秒时间戳（用本地时区构造，避免测试受 CI 时区影响）
+    fn today_noon_ms() -> i64 {
+        use chrono::{Datelike, Local, TimeZone};
+        let n = Local::now();
+        Local.with_ymd_and_hms(n.year(), n.month(), n.day(), 12, 0, 0)
+            .single().unwrap().timestamp_millis()
+    }
+    // 40 天前 —— 无论今天几号都必然落在上个月，用来验证跨月事件被排除
+    fn prev_month_ms() -> i64 {
+        today_noon_ms() - 40 * 86_400_000
+    }
+
+    #[test]
+    fn cursor_token_formula_matches_the_website() {
+        // 真实数据（cursor.com get-filtered-usage-events）：这三条在网页 Tokens 列分别是
+        // 8.7万 / 17.9万 / 17.9万，正好等于 input+output+cacheRead 之和。
+        assert_eq!(ev(0, 33167, 638, 52992).tokens(), 86_797); // ≈ 8.7万
+        assert_eq!(ev(0, 172850, 74, 6016).tokens(), 178_940); // ≈ 17.9万
+        assert_eq!(ev(0, 251, 539, 177920).tokens(), 178_710); // ≈ 17.9万
+    }
+
+    #[test]
+    fn cursor_events_fold_today_and_exclude_other_months() {
+        let mut u = mem();
+        u.apply_cursor_events(&[
+            ev(today_noon_ms(), 33167, 638, 52992),   // 今天：86797
+            ev(today_noon_ms(), 172850, 74, 6016),    // 今天另一条：178940
+            ev(prev_month_ms(), 999999, 0, 0),        // 上个月：既不计今天，也不计本月
+        ]);
+        assert_eq!(day_of(&u, "cursor"), 86_797 + 178_940);
+        assert_eq!(u.month_tokens["cursor"], 86_797 + 178_940);
+    }
+
+    #[test]
+    fn cursor_event_parses_from_the_userscript_wire_shape() {
+        // 油猴脚本实际发来的一条（字段名 camelCase）
+        let e: CursorEvent = serde_json::from_str(
+            r#"{"ts":1784015817917,"input":33167,"output":638,"cacheRead":52992,"cacheWrite":0}"#,
+        )
+        .unwrap();
+        assert_eq!(e.ts_ms, 1784015817917);
+        assert_eq!(e.tokens(), 86_797);
+        // 缺字段应默认 0，不报错
+        let e2: CursorEvent = serde_json::from_str(r#"{"ts":1,"input":5}"#).unwrap();
+        assert_eq!(e2.tokens(), 5);
+    }
+
+    #[test]
+    fn cursor_reload_overwrites_not_accumulates() {
+        // 每次轮询都重发本月全量 —— 必须覆盖，不能像 record() 那样累加，否则每 5 分钟翻一倍
+        let mut u = mem();
+        let e = [ev(today_noon_ms(), 33167, 638, 52992)];
+        u.apply_cursor_events(&e);
+        u.apply_cursor_events(&e);
+        u.apply_cursor_events(&e);
+        assert_eq!(day_of(&u, "cursor"), 86_797);
+    }
+
+    #[test]
+    fn cursor_zero_today_clears_the_bucket() {
+        let mut u = mem();
+        u.apply_cursor_events(&[ev(today_noon_ms(), 1000, 0, 0)]);
+        assert_eq!(day_of(&u, "cursor"), 1000);
+        u.apply_cursor_events(&[]); // 新的一天开始、今天还没用量
+        assert_eq!(day_of(&u, "cursor"), 0);
+        assert!(!u.day_tokens.contains_key("cursor"));
     }
 
     #[test]
