@@ -110,7 +110,7 @@ struct Node { String name; bool online; String net; Tool tools[MAX_TOOLS]; int t
 Node g_nodes[MAX_NODES]; int g_nodeCount=0;
 
 // ===== 全局 AI 配额（中区）=====
-// 在线节点按 tool_id 聚合：同一个 AI 只显示一份；used 保留小数，最终剩余量按 floor(100-used) 显示。
+// 所有节点最近上报的数据按 tool_id 聚合：同一个 AI 只显示一份；used 保留小数，最终剩余量按 floor(100-used) 显示。
 #define MAX_QTOOLS 6
 struct QuotaTool {
   String id, name, blocked;
@@ -400,7 +400,7 @@ void drawQuotaGauge(const QuotaTool& q,bool weekly,int y){
   int remain=quotaRemaining(used); uint16_t col=quotaColor(remain);
   lcd.fillRect(3,y,3,QUOTA_ROW_H,q.accent);
   lcd.setTextColor(C_DIM,C_BG); lcd.setCursor(10,y+1); lcd.print(clipW(q.name,96));
-  lcd.setTextColor(C_DIM2,C_BG); lcd.setCursor(112,y+1); lcd.print(weekly?"周":"会话");
+  lcd.setTextColor(C_DIM2,C_BG); lcd.setCursor(112,y+1); lcd.print(weekly?"周":"5h");
   const int bx=152,bw=64,by=y+5;
   lcd.drawRect(bx,by,bw,6,C_HAIR);
   int w=(bw-2)*remain/100; if(remain>0&&w<1)w=1; if(w>bw-2)w=bw-2;
@@ -427,8 +427,8 @@ void drawQuotaPanel(){
   int y=top+QUOTA_TITLE_H;
   for(int i=0;i<g_quotaCount;i++){
     QuotaTool& q=g_quota[i];
-    if(quotaWindowVisible(q.wkUsed,q.wkReset) && y+QUOTA_ROW_H<=bottom){ drawQuotaGauge(q,true,y); y+=QUOTA_ROW_H; }
     if(quotaWindowVisible(q.sesUsed,q.sesReset) && y+QUOTA_ROW_H<=bottom){ drawQuotaGauge(q,false,y); y+=QUOTA_ROW_H; }
+    if(quotaWindowVisible(q.wkUsed,q.wkReset) && y+QUOTA_ROW_H<=bottom){ drawQuotaGauge(q,true,y); y+=QUOTA_ROW_H; }
     if(q.blocked.length() && y+QUOTA_ROW_H<=bottom){ drawQuotaBlocked(q,y); y+=QUOTA_ROW_H; }
   }
 }
@@ -511,7 +511,8 @@ bool parseNodes(const String& payload){
         if(tl.wkPct==0 && tl.wkReset==0) tl.wkPct=-1;
         if(tl.sesPct==0 && tl.sesReset==0) tl.sesPct=-1;
       }
-      if(nd.online && (tl.quota.length() || tl.wkPct>=0 || tl.sesPct>=0)){
+      // 离线节点仍保留最近一次上报的额度；完全没有 quota/quota_usage 的工具不创建空额度行。
+      if(tl.quota.length() || tl.wkPct>=0 || tl.sesPct>=0){
         if(tl.quota.length() || tl.wkReset>0 || tl.sesReset>0) g_hasQuotaClock=true;
         int qi=findQuota(tid); if(qi<0) qi=addQuota(tid,tl.name,tl.accent);
         if(qi>=0){
@@ -619,7 +620,7 @@ void setup(){
   lcd.setFont(&fonts::efontCN_16);
 #endif
   lcd.setTextSize(1);
-  C_BG=lcd.color565(20,21,25); C_FG=lcd.color565(232,232,234); C_DIM=lcd.color565(162,165,172); C_DIM2=lcd.color565(120,124,132);
+  C_BG=lcd.color565(0,0,0); C_FG=lcd.color565(232,232,234); C_DIM=lcd.color565(162,165,172); C_DIM2=lcd.color565(120,124,132);
   C_HAIR=lcd.color565(48,50,56); C_DEVBG=lcd.color565(32,35,42);
   C_GREEN=lcd.color565(34,224,122); C_YELLOW=lcd.color565(255,192,46); C_RED=lcd.color565(255,77,77);
   // 各 AI 的品牌色（与桌面端 toolAccent 一致）
