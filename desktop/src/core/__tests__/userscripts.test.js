@@ -340,9 +340,10 @@ describe("full quota layout", () => {
     expect(winCss).toContain(
       "grid-template-columns: 18px minmax(20px, 1fr) 31px 68px 40px;",
     );
+    expect(winCss).toMatch(/\.board\.win \.full-quota-group\s*\{[^}]*padding-right:\s*14px;/s);
     expect(winCss).toContain("grid-template-columns: 52px minmax(0, 1fr) 46px;");
     expect(winCss).toMatch(/\.board\.win \.full-quota-metrics\s*\{[^}]*gap:\s*0;/s);
-    expect(winCss).toMatch(/\.board\.win \.full-quota-metric\s*\{[^}]*min-height:\s*13px;/s);
+    expect(winCss).toMatch(/\.board\.win \.full-quota-metric\s*\{[^}]*min-height:\s*11px;/s);
     expect(winCss).toMatch(/\.board\.win \.full-sec-title,[^}]*white-space:\s*nowrap;/s);
     expect(app).toContain("const WINDOWS_FULL_WIDGET_WIDTH = 260;");
     expect(app).toContain(
