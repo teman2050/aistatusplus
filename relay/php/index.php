@@ -1,9 +1,9 @@
 <?php
-// AIStatus+ 云中转 relay（PHP + JSON 文件，宝塔友好）。强化版：读端鉴权 + 每台独立推送 token + 设备管理。
+// AIStatus+ 云中转 relay（PHP + JSON 文件，宝塔友好）。桌面端用一个中转令牌完成上报与汇总读取。
 // 逻辑与已验证的 Rust 版（relay/src/main.rs）一致。
 //
-// 端点：GET / -> 看板 | GET /api/ping | POST /api/node/report（校验推送 token）
-//       GET /api/nodes/summary（校验 access）| GET/POST /api/admin/tokens | POST /api/admin/tokens/delete | POST /api/node/delete
+// 端点：GET / -> 看板 | GET /api/ping | POST /api/node/report | GET /api/nodes/summary
+//       GET/POST /api/admin/tokens | POST /api/admin/tokens/delete | POST /api/node/delete
 // 路由靠前端控制器 + 宝塔"伪静态"把请求转发到 index.php（见 README）。
 
 // API 绝不能把 PHP warning/notice 输出到响应体（否则会把 HTML 混进 JSON，破坏解析）。
@@ -46,6 +46,19 @@ function req_token() {
 }
 function access_ok(array $cfg, $token): bool {
     return $cfg['access_token'] === '' || (is_string($token) && hash_equals((string)$cfg['access_token'], $token));
+}
+// 节点状态读写使用同一个令牌。access token 可读写；旧设备 token 也只兼容 report/summary，
+// 不能通过 access_ok，因此不会获得管理、删除或用量接口权限。
+function report_or_summary_ok(array $cfg, array $tokens, $token): bool {
+    return access_ok($cfg, $token) || (is_string($token) && isset($tokens[$token]));
+}
+function compare_tools(array $a, array $b): int {
+    static $order = ['claude_code' => 0, 'codex' => 1, 'cursor' => 2];
+    $aId = (string)($a['id'] ?? $a['tool_id'] ?? '');
+    $bId = (string)($b['id'] ?? $b['tool_id'] ?? '');
+    $aOrder = $order[$aId] ?? count($order);
+    $bOrder = $order[$bId] ?? count($order);
+    return ($aOrder <=> $bOrder) ?: strcmp($aId, $bId);
 }
 function body_json() {
     $raw = file_get_contents('php://input');
@@ -272,24 +285,28 @@ if ($method === 'GET' && $path === '/api/ping') {
     out(200, ['ok' => true, 'app' => 'aistatusplus-relay', 'v' => $V, 'secure' => $secure]);
 }
 
-// ---- 上报（校验推送 token）----
+// ---- 上报（统一中转令牌）----
 if ($method === 'POST' && $path === '/api/node/report') {
-    if ($secure) {
-        $tokens = load_json($tokensFile);
-        if (!is_string($token) || !isset($tokens[$token])) out(401, ['ok' => false, 'error' => 'unauthorized']);
-    }
+    $tokens = $secure ? load_json($tokensFile) : [];
+    if (!report_or_summary_ok($cfg, $tokens, $token)) out(401, ['ok' => false, 'error' => 'unauthorized']);
     $body = body_json();
     if ($body === null) out(400, ['ok' => false, 'error' => 'bad json']);
     $id = (isset($body['id']) && is_string($body['id']) && $body['id'] !== '') ? $body['id'] : null;
     if ($id === null) out(400, ['ok' => false, 'error' => 'missing id']);
     update_json($nodesFile, function (array $nodes) use ($id, $body, $now, $cfg): array {
+        $incomingName = strtolower(trim((string)($body['name'] ?? '')));
         foreach ($nodes as $k => $n) {
             if (($now - (int)($n['ts'] ?? 0)) > (int)$cfg['prune_ttl']) unset($nodes[$k]);
+            if ((string)$k !== $id && $incomingName !== '') {
+                $oldBody = is_array($n['body'] ?? null) ? $n['body'] : [];
+                $oldName = strtolower(trim((string)($oldBody['name'] ?? '')));
+                if ($oldName === $incomingName) unset($nodes[$k]);
+            }
         }
         $nodes[$id] = ['ts' => $now, 'body' => $body];
         return $nodes;
     });
-    if ($secure && is_string($token)) {
+    if ($secure && is_string($token) && isset($tokens[$token])) {
         update_json($tokensFile, function (array $tk) use ($token, $now, $id): array {
             if (isset($tk[$token])) { $tk[$token]['last_seen'] = $now; $tk[$token]['node_id'] = $id; }
             return $tk;
@@ -446,8 +463,8 @@ if ($method === 'GET' && $path === '/api/usage/series') {
             'models' => $modelsOut,           // optional compatible dimension; tool total remains authoritative
         ];
     }
-    // 用量大的排前面
-    usort($toolsOut, fn($a, $b) => $b['total'] <=> $a['total']);
+    // 与桌面悬浮窗、配额区保持同一套 AI 工具顺序。
+    usort($toolsOut, 'compare_tools');
 
     $totals = array_fill(0, count($dates), 0);
     foreach ($toolsOut as $t) {
@@ -549,15 +566,15 @@ if ($method === 'GET' && $path === '/api/usage/weekly') {
             'series' => $series,         // 滚动7日已用，随 chartDays
         ];
     }
-    // 反推额度大的排前面，其次按已用
-    usort($toolsOut, fn($a, $b) => ($b['ceiling'] ?? $b['used7d']) <=> ($a['ceiling'] ?? $a['used7d']));
+    usort($toolsOut, 'compare_tools');
 
     out(200, ['ok' => true, 'v' => $V, 'days' => $chartDays, 'tools' => $toolsOut]);
 }
 
-// ---- 聚合读取（校验 access）----
+// ---- 聚合读取（统一中转令牌）----
 if ($method === 'GET' && $path === '/api/nodes/summary') {
-    if (!access_ok($cfg, $token)) out(401, ['ok' => false, 'error' => 'unauthorized']);
+    $tokens = $secure ? load_json($tokensFile) : [];
+    if (!report_or_summary_ok($cfg, $tokens, $token)) out(401, ['ok' => false, 'error' => 'unauthorized']);
     $nodes = load_json($nodesFile);
     $arr = [];
     foreach ($nodes as $id => $n) {
@@ -572,7 +589,7 @@ if ($method === 'GET' && $path === '/api/nodes/summary') {
     out(200, ['ok' => true, 'v' => $V, 'nodes' => $arr]);
 }
 
-// ---- 管理：设备推送 token（校验 access）----
+// ---- 管理：旧设备 token（仅兼容旧客户端，校验 access）----
 if ($method === 'GET' && $path === '/api/admin/tokens') {
     if (!access_ok($cfg, $token)) out(401, ['ok' => false, 'error' => 'unauthorized']);
     $tokens = load_json($tokensFile);

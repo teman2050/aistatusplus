@@ -6,11 +6,27 @@ export type VisibleStatus =
   | "paused"
   | "stale";
 
+/**
+ * A tool's quota windows. Each AI has different ones and only fills in the windows its plan has;
+ * a missing window is `used = 0, reset = 0`, which readers treat as "no such number", not "0% used":
+ *   Claude Code — 5h + weekly
+ *   Codex       — 5h + weekly (its 5h often reports as the weekly one; classified by window length)
+ *   Cursor      — monthly (billed monthly, so the limit is the billing cycle)
+ */
 export interface QuotaUsage {
   h5_used: number; // 5h window used %
   h5_reset: number; // epoch seconds
   week_used: number; // weekly window used %
   week_reset: number;
+  month_used?: number; // monthly window used % (Cursor); absent from older nodes
+  month_reset?: number;
+  /**
+   * Tokens this node burned inside the CURRENT window (absent from older nodes). Each machine
+   * counts only its own burn, so readers sum the field across nodes for one account-level total.
+   */
+  h5_tokens?: number;
+  week_tokens?: number;
+  month_tokens?: number;
 }
 
 export interface ToolInfo {
@@ -36,6 +52,40 @@ export interface TaskInfo {
 }
 
 export type NetworkStatus = "ok" | "flaky" | "down";
+
+/** Per-tool token counters a node reports: d = today so far, m = this month so far. */
+export interface UsageToolEntry {
+  id: string;
+  d: number;
+  m: number;
+}
+
+export interface NodeUsage {
+  day?: string;
+  month?: string;
+  tools?: UsageToolEntry[];
+}
+
+/**
+ * One machine in the aggregate, exactly as the relay serves it (`/api/nodes/summary`) and as
+ * the local backend reports itself (`get_local_node`) — the same raw snapshot the normal view
+ * renders, plus this node's identity and token counters. The full view consumes a list of these.
+ */
+export interface NodeSnapshot {
+  id: string;
+  name: string;
+  online: boolean;
+  network: NetworkStatus;
+  tools: ToolInfo[];
+  tasks: TaskInfo[];
+  usage?: NodeUsage | null;
+  /**
+   * Quota readings by tool_id, independent of which tools are connected — the resident view of
+   * the same numbers `tools[].quota_usage` carries for live tools. Absent from nodes running an
+   * older build, so readers fall back to the per-tool copy.
+   */
+  quota_usage?: Record<string, QuotaUsage> | null;
+}
 
 export interface Snapshot {
   tools: ToolInfo[];

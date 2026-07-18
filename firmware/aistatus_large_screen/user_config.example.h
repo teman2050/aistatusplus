@@ -23,6 +23,6 @@
 // 4.0 寸 ST7796 SPI 屏参数。正常保持默认值；出现白屏或花屏时先把写入频率降到 27000000。
 #define LCD_SPI_FREQ_WRITE 40000000
 // 画面明暗反相时切换 true / false。
-#define LCD_INVERT false
+#define LCD_INVERT true
 // 红蓝颜色颠倒时切换 true / false。
 #define LCD_RGB_ORDER false

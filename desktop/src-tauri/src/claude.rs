@@ -8,6 +8,9 @@ use std::time::{Duration, SystemTime};
 
 const POLL_SECS: u64 = 3;
 const ACTIVE_WINDOW: Duration = Duration::from_secs(24 * 3600);
+/// Claude Desktop's embedded Claude Code writes project transcripts but does not always run the
+/// CLI settings hooks. A recent write is therefore the cross-entrypoint activity heartbeat.
+const RUNNING_WINDOW: Duration = Duration::from_secs(120);
 const MAX_TRANSCRIPTS: usize = 40;
 const TAIL_BYTES: u64 = 256 * 1024;
 
@@ -17,6 +20,13 @@ struct ClaudeQuota {
     workspace: String,
     transcript_path: String,
     quota_reset: String,
+}
+
+#[derive(Debug, Clone)]
+struct ClaudeActivity {
+    task_id: String,
+    workspace: String,
+    transcript_path: String,
 }
 
 fn home_dir() -> PathBuf {
@@ -164,6 +174,43 @@ fn scan_blocked(base: &Path) -> HashMap<String, ClaudeQuota> {
     active
 }
 
+fn scan_activity(base: &Path) -> HashMap<String, ClaudeActivity> {
+    let mut active = HashMap::new();
+    for path in recent_transcripts(base) {
+        if !recently_modified(&path, RUNNING_WINDOW) {
+            continue;
+        }
+        let (task_id, workspace) = transcript_meta(&path);
+        active.insert(
+            task_id.clone(),
+            ClaudeActivity {
+                task_id,
+                workspace,
+                transcript_path: path.to_string_lossy().to_string(),
+            },
+        );
+    }
+    active
+}
+
+fn activity_event(activity: &ClaudeActivity) -> IncomingEvent {
+    IncomingEvent {
+        tool_id: "claude_code".to_string(),
+        event_type: "task_update".to_string(),
+        workspace: Some(activity.workspace.clone()),
+        cwd: None,
+        session_id: Some(activity.task_id.clone()),
+        task_id: Some(activity.task_id.clone()),
+        status: Some("running".to_string()),
+        message: Some(String::new()),
+        tokens: None,
+        model: None,
+        transcript_path: Some(activity.transcript_path.clone()),
+        quota_reset: None,
+        timestamp: None,
+    }
+}
+
 fn quota_event(block: &ClaudeQuota) -> IncomingEvent {
     IncomingEvent {
         tool_id: "claude_code".to_string(),
@@ -203,21 +250,37 @@ fn done_event(task_id: &str) -> IncomingEvent {
 pub fn start(store: Arc<Mutex<Store>>) {
     let base = claude_projects_dir();
     thread::spawn(move || {
-        let mut prev: HashSet<String> = HashSet::new();
+        let mut prev_blocked: HashSet<String> = HashSet::new();
+        let mut prev_active: HashSet<String> = HashSet::new();
         loop {
-            let active = scan_blocked(&base);
-            let cur: HashSet<String> = active.keys().cloned().collect();
+            let activities = scan_activity(&base);
+            let active_ids: HashSet<String> = activities.keys().cloned().collect();
+            let blocked = scan_blocked(&base);
+            let blocked_ids: HashSet<String> = blocked.keys().cloned().collect();
             {
                 let mut s = store.lock().unwrap();
-                for block in active.values() {
+                // Activity first, then blocked: a quota signal must win when both describe the
+                // same just-written transcript.
+                for activity in activities.values() {
+                    s.apply(activity_event(activity));
+                }
+                for block in blocked.values() {
                     // Re-apply while blocked so a long weekly/session limit does not expire from silence.
                     s.apply(quota_event(block));
                 }
-                for task_id in prev.difference(&cur) {
-                    s.apply(done_event(task_id));
+                for task_id in prev_active.difference(&active_ids) {
+                    if !blocked_ids.contains(task_id) {
+                        s.apply(done_event(task_id));
+                    }
+                }
+                for task_id in prev_blocked.difference(&blocked_ids) {
+                    if !active_ids.contains(task_id) {
+                        s.apply(done_event(task_id));
+                    }
                 }
             }
-            prev = cur;
+            prev_active = active_ids;
+            prev_blocked = blocked_ids;
             thread::sleep(Duration::from_secs(POLL_SECS));
         }
     });
@@ -260,6 +323,25 @@ mod tests {
         let block = active.get("session-a").unwrap();
         assert_eq!(block.workspace, "LongTodo");
         assert_eq!(block.quota_reset, "session|2:50 PM");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scan_activity_detects_a_recent_embedded_claude_transcript() {
+        let mut dir = std::env::temp_dir();
+        dir.push(format!("asb_claude_activity_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("session-live.jsonl");
+        let mut f = fs::File::create(&path).unwrap();
+        writeln!(
+            f,
+            r#"{{"sessionId":"session-live","cwd":"C:\\work\\LiveProject","type":"assistant"}}"#
+        )
+        .unwrap();
+        drop(f);
+        let active = scan_activity(&dir);
+        assert_eq!(active["session-live"].workspace, "LiveProject");
+        assert!(activity_event(&active["session-live"]).transcript_path.is_some());
         let _ = fs::remove_dir_all(&dir);
     }
 

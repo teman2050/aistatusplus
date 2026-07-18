@@ -3,6 +3,7 @@ import { t } from "../core/i18n";
 import { formatQuotaRow, quotaWarnings, toolAccent } from "../core/status";
 import type { NetworkStatus, TaskInfo, ToolInfo } from "../core/types";
 import { QuotaIcon } from "./QuotaIcon";
+import { QuotaWarningIcon } from "./QuotaWarningIcon";
 import { TaskRow } from "./TaskRow";
 
 /**
@@ -71,7 +72,11 @@ export function ToolSection({
       {tasks.length === 0
         ? network === "ok" && (
             <div className="task-row">
-              <span className="status-icon online">●</span>
+              {warnings.length > 0 ? (
+                <QuotaWarningIcon />
+              ) : (
+                <span className="status-icon online">●</span>
+              )}
               <span className="idle-text">{t("online")}</span>
             </div>
           )

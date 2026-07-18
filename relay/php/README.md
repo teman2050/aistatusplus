@@ -2,6 +2,8 @@
 
 云中转 + 网页看板 + 设备管理。纯 PHP + JSON 文件（flock），无需数据库。逻辑与已验证的 Rust 版一致。
 
+升级顺序：先覆盖服务端 `index.php`，确认 `/api/ping` 正常后，再升级桌面端。旧版中转不支持同一个令牌同时上报和读取。
+
 ## 文件
 
 - `index.php` 前端控制器（所有路由）
@@ -10,8 +12,8 @@
 
 ## 鉴权
 
-- **access_token**：管理/查看密钥。打开看板、读聚合、管理设备令牌都要它。在 `config.local.php` 设。
-- **每台电脑的推送 token**：登录看板 →「管理」→ 生成，填进那台电脑 AIStatus+ 的「令牌」。可单独吊销。
+- **中转令牌**：就是 `config.local.php` 里的 `access_token`。桌面上报、读取汇总、网页看板都使用这一项。
+- 旧版生成的设备 token 仍兼容节点上报和汇总读取，但新桌面端无需再区分两种令牌。
 
 ## 端点
 
@@ -19,8 +21,8 @@
 |---|---|---|
 | GET | `/` | 无（看板页面本身；数据仍需 token）|
 | GET | `/api/ping` | 无 |
-| POST | `/api/node/report` | 推送 token |
-| GET | `/api/nodes/summary` | access_token |
+| POST | `/api/node/report` | 中转令牌 |
+| GET | `/api/nodes/summary` | 中转令牌 |
 | GET/POST | `/api/admin/tokens` | access_token（列/建）|
 | POST | `/api/admin/tokens/delete` | access_token |
 | POST | `/api/node/delete` | access_token |
@@ -50,16 +52,14 @@
 
 ## 部署后怎么用
 
-1. 浏览器打开 `https://aistatusplus.whereismytoken.com` → 输入 access_token 登录。
-2. 右上「管理」→ 输设备名（如"书房台式机"）→ 生成令牌 → 复制。
-3. 那台电脑的 AIStatus+ 设置「云聚合」区：
-   - 中转地址：`https://aistatusplus.whereismytoken.com`
-   - 令牌：刚复制的推送 token
-   - 本机名：随意
-4. 每台电脑重复 2-3（各自一个令牌）。看板上就会出现所有电脑。
+1. 浏览器打开 `https://aistatusplus.whereismytoken.com`，使用 `access_token` 登录。
+2. 每台电脑的 AIStatus+ 设置「云聚合」区只填：
+   - 本机名
+   - 中转令牌（同一个 `access_token`）
+3. 中转地址已经内置，不需要填写。看板会汇总所有电脑。
 
 ## 安全须知
 
-- `access_token` 和每台推送 token 都别泄露；数据目录别放进 web 可访问目录（默认已在站点根外）。
+- 中转令牌可以读写所有节点状态，不能泄露；数据目录别放进 web 可访问目录（默认已在站点根外）。
 - 若把数据目录改到站点内，务必在伪静态加 `location ~ ^/aisp-relay-data/ { return 404; }`。
 - 更新看板：改了 `web/board.html` 后重新把它拷成 `relay/php/board.html` 再上传。

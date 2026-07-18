@@ -1,15 +1,14 @@
 //! AIStatus+ cloud relay — aggregator behind `aistatusplus.whereismytoken.com`.
 //!
-//! Each computer's AIStatus+ desktop pushes its raw snapshot (`POST /api/node/report`) using
-//! its own per-node push token; the dashboard/devices read the combined list
-//! (`GET /api/nodes/summary`) with the access token. Aggregation lives here so the ESP32 only
-//! makes one request. Deploy behind Caddy/宝塔 (TLS) reverse-proxying https://<domain> here.
+//! Each AIStatus+ desktop uses one relay token for both reporting its raw snapshot
+//! (`POST /api/node/report`) and reading the combined list (`GET /api/nodes/summary`).
+//! The access token works as that relay token; legacy registered device tokens remain valid for
+//! these two node-status routes only. Aggregation lives here so the ESP32 makes one request.
 //!
-//! Auth (two kinds of secret):
-//!   ACCESS_TOKEN  admin/read secret — required to read the summary and use /api/admin/*.
+//! Auth:
+//!   ACCESS_TOKEN  one relay/admin secret; accepted for report, summary and /api/admin/*.
 //!                 Empty = dev mode: everything open (no auth). Set it to enable secure mode.
-//!   per-node push tokens — created via /api/admin/tokens, one per computer, revocable. In
-//!                 secure mode a report must carry a registered token.
+//!   Legacy per-node tokens remain accepted for report+summary, but never gain admin privileges.
 //!
 //! Env: PORT (7810), ACCESS_TOKEN (""), ONLINE_TTL (30), PRUNE_TTL (3600).
 //!
@@ -34,7 +33,7 @@ struct Node {
     body: Value,
 }
 
-/// A registered per-node push token.
+/// A legacy registered per-node token, still valid for report+summary only.
 struct TokenEntry {
     label: String,
     created: u64,
@@ -110,6 +109,17 @@ fn access_ok(cfg: &Config, token: Option<&str>) -> bool {
     !cfg.secure() || token == Some(cfg.access_token.as_str())
 }
 
+/// Node-status read/write gate. The one access token works everywhere; legacy registered device
+/// tokens remain compatible for report+summary only and never pass the admin `access_ok` gate.
+fn report_or_summary_ok(st: &State, cfg: &Config, token: Option<&str>) -> bool {
+    if access_ok(cfg, token) {
+        return true;
+    }
+    token
+        .map(|value| st.tokens.lock().unwrap().contains_key(value))
+        .unwrap_or(false)
+}
+
 fn read_body(req: &mut Request) -> Option<Value> {
     let mut raw = String::new();
     if req.as_reader().read_to_string(&mut raw).is_err() {
@@ -131,7 +141,27 @@ fn apply_report(
         .filter(|s| !s.is_empty())
         .ok_or("missing id")?
         .to_string();
+    let incoming_name = body
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase);
     nodes.retain(|_, n| now.saturating_sub(n.ts) <= prune_ttl);
+    // A reinstalled app can arrive once with a new id. Treat the same normalized machine name as
+    // a replacement so users do not wait an hour for a duplicate offline card to be pruned.
+    if let Some(name) = incoming_name {
+        nodes.retain(|old_id, n| {
+            old_id == &id
+                || n.body
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .map(str::to_lowercase)
+                    .as_deref()
+                    != Some(name.as_str())
+        });
+    }
     nodes.insert(id.clone(), Node { ts: now, body });
     Ok(id)
 }
@@ -199,15 +229,8 @@ fn handle(req: &mut Request, st: &State, cfg: &Config) -> Resp {
         ),
 
         (Method::Post, "/api/node/report") => {
-            // secure mode: the report token must be a registered per-node token
-            if cfg.secure() {
-                let ok = token
-                    .as_deref()
-                    .map(|t| st.tokens.lock().unwrap().contains_key(t))
-                    .unwrap_or(false);
-                if !ok {
-                    return json_response(401, r#"{"ok":false,"error":"unauthorized"}"#.to_string());
-                }
+            if !report_or_summary_ok(st, cfg, token.as_deref()) {
+                return json_response(401, r#"{"ok":false,"error":"unauthorized"}"#.to_string());
             }
             let Some(body) = read_body(req) else {
                 return json_response(400, r#"{"ok":false,"error":"bad json"}"#.to_string());
@@ -228,7 +251,7 @@ fn handle(req: &mut Request, st: &State, cfg: &Config) -> Resp {
         }
 
         (Method::Get, "/api/nodes/summary") => {
-            if !access_ok(cfg, token.as_deref()) {
+            if !report_or_summary_ok(st, cfg, token.as_deref()) {
                 return json_response(401, r#"{"ok":false,"error":"unauthorized"}"#.to_string());
             }
             let nodes = st.nodes.lock().unwrap();
@@ -350,6 +373,15 @@ mod tests {
     }
 
     #[test]
+    fn a_new_id_for_the_same_machine_name_replaces_the_stale_node() {
+        let mut nodes = HashMap::new();
+        apply_report(&mut nodes, 1000, 3600, report("old", "Win Home", "RUN")).unwrap();
+        apply_report(&mut nodes, 1001, 3600, report("new", " win home ", "RUN")).unwrap();
+        assert_eq!(nodes.len(), 1);
+        assert!(nodes.contains_key("new"));
+    }
+
+    #[test]
     fn access_gate_open_in_dev_enforced_in_secure() {
         let dev = Config { access_token: String::new(), online_ttl: 30, prune_ttl: 3600 };
         assert!(access_ok(&dev, None));
@@ -357,6 +389,23 @@ mod tests {
         assert!(!access_ok(&sec, None));
         assert!(!access_ok(&sec, Some("nope")));
         assert!(access_ok(&sec, Some("sek")));
+    }
+
+    #[test]
+    fn one_relay_token_gate_accepts_access_or_registered_but_not_invalid() {
+        let cfg = Config { access_token: "access".to_string(), online_ttl: 30, prune_ttl: 3600 };
+        let mut registered = HashMap::new();
+        registered.insert(
+            "device".to_string(),
+            TokenEntry { label: "PC".to_string(), created: 1, last_seen: 0, node_id: String::new() },
+        );
+        let st = State { nodes: Mutex::new(HashMap::new()), tokens: Mutex::new(registered) };
+        assert!(report_or_summary_ok(&st, &cfg, Some("access")));
+        assert!(report_or_summary_ok(&st, &cfg, Some("device")));
+        assert!(!report_or_summary_ok(&st, &cfg, Some("wrong")));
+        assert!(!report_or_summary_ok(&st, &cfg, None));
+        // Registered device tokens are deliberately not admin tokens.
+        assert!(!access_ok(&cfg, Some("device")));
     }
 
     #[test]

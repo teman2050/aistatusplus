@@ -71,15 +71,55 @@ fn handle(req: &mut Request, store: &Arc<Mutex<Store>>) -> Resp {
             if req.as_reader().read_to_string(&mut body).is_err() {
                 return json_response(400, r#"{"ok":false,"error":"unreadable body"}"#.to_string());
             }
+            // 月配额（Cursor 是按月计费，额度窗口就是计费周期）：油猴脚本从
+            // cursor.com/api/dashboard/get-current-period-usage 读 planUsage.totalPercentUsed
+            // （网页 Spending 页那个 Total %）+ billingCycleEnd。老版本脚本不带 quota，
+            // 那时必须【原样保留】已存的读数 —— 不能把它清成 0。
+            #[derive(serde::Deserialize)]
+            struct CursorQuota {
+                #[serde(default)]
+                percent: f64,
+                #[serde(default, rename = "resetsAtMs")]
+                resets_at_ms: i64,
+                // Tokens burned in the current billing cycle, summed by the userscript (it alone
+                // sees events back to the cycle start). Absent from older scripts -> window token
+                // stays unknown ("—") rather than a wrong number. This is the cursor month window's
+                // per-window token; the day/month ledger below is a separate (calendar) count.
+                #[serde(default, rename = "cycleTokens")]
+                cycle_tokens: Option<u64>,
+            }
             #[derive(serde::Deserialize)]
             struct Payload {
                 #[serde(default)]
-                events: Vec<crate::usage::CursorEvent>,
+                events: Option<Vec<crate::usage::CursorEvent>>,
+                #[serde(default)]
+                quota: Option<CursorQuota>,
             }
             match serde_json::from_str::<Payload>(&body) {
                 Ok(p) => {
                     let mut s = store.lock().unwrap();
-                    s.usage.apply_cursor_events(&p.events);
+                    if let Some(q) = &p.quota {
+                        s.set_quota_usage(
+                            "cursor",
+                            Some(crate::store::QuotaUsage {
+                                month_used: q.percent,
+                                // ms -> s; 0 stays 0 ("unknown"), never a 1970 timestamp
+                                month_reset: if q.resets_at_ms > 0 { q.resets_at_ms / 1000 } else { 0 },
+                                ..Default::default()
+                            }),
+                        );
+                        // Overwrite the month window's per-window token with the userscript's
+                        // cycle sum (authoritative snapshot). Must run after set_quota_usage, which
+                        // just created/updated the cursor window that this attaches the count to.
+                        if let Some(ct) = q.cycle_tokens {
+                            s.set_window_tokens("cursor", ct);
+                        }
+                    }
+                    // 字段缺席 = 网页事件请求本轮失败，保留旧 token；Some([]) = 网页成功确认
+                    // 当前周期没有事件，才允许权威清零。两者不能用 serde default 混在一起。
+                    if let Some(events) = &p.events {
+                        s.usage.apply_cursor_events(events);
+                    }
                     let snap = s.usage.snapshot();
                     s.usage.maybe_save();
                     json_response(200, serde_json::json!({"ok": true, "usage": snap}).to_string())
@@ -129,13 +169,26 @@ fn handle(req: &mut Request, store: &Arc<Mutex<Store>>) -> Resp {
             };
             match serde_json::from_str::<Payload>(&body) {
                 Ok(p) => {
-                    let (h5_used, h5_reset) = epoch(&p.session);
-                    let (week_used, week_reset) = epoch(&p.weekly);
                     let mut s = store.lock().unwrap();
-                    s.set_quota_usage(
-                        "claude_code",
-                        Some(crate::store::QuotaUsage { h5_used, h5_reset, week_used, week_reset }),
-                    );
+                    // 只覆盖【这次真的报了】的窗口，其余原样保留。
+                    // claude.ai 的 usage 响应不是每次都带 weekly（limits[] 里就没有 weekly 组），
+                    // 而这里以前是整个结构覆盖写入：一次 session-only 的推送就把已知的周配额
+                    // 抹成 0/0，周配额那一行随即消失 —— 每 30 分钟就可能抹一次。
+                    // Claude has no monthly window; zeros there mean "no such number" to readers.
+                    let mut q = s
+                        .quota_usage_for("claude_code")
+                        .unwrap_or_default();
+                    if p.session.is_some() {
+                        let (used, reset) = epoch(&p.session);
+                        q.h5_used = used;
+                        q.h5_reset = reset;
+                    }
+                    if p.weekly.is_some() {
+                        let (used, reset) = epoch(&p.weekly);
+                        q.week_used = used;
+                        q.week_reset = reset;
+                    }
+                    s.set_quota_usage("claude_code", Some(q));
                     json_response(200, r#"{"ok":true}"#.to_string())
                 }
                 Err(e) => json_response(
@@ -194,7 +247,8 @@ mod tests {
             "events": [
                 {"ts": ts, "input": 33167, "output": 638, "cacheRead": 52992, "cacheWrite": 0},
                 {"ts": ts, "input": 172850, "output": 74, "cacheRead": 6016, "cacheWrite": 0},
-            ]
+            ],
+            "quota": {"percent": 43.5, "resetsAtMs": 1_785_513_540_000_i64, "cycleTokens": 9_200_000}
         })
         .to_string();
 
@@ -215,6 +269,43 @@ mod tests {
             .find(|t| t["id"] == "cursor")
             .expect("cursor 应出现在台账里");
         assert_eq!(cursor["d"], 86_797 + 178_940);
+
+        // 月配额与 token 事件走同一个端点；毫秒必须转成 epoch 秒并保留小数百分比。
+        let quota = store
+            .lock()
+            .unwrap()
+            .quota_usage_for("cursor")
+            .expect("cursor 应保存月配额");
+        assert_eq!(quota.month_used, 43.5);
+        assert_eq!(quota.month_reset, 1_785_513_540);
+        assert_eq!(quota.h5_reset, 0);
+        assert_eq!(quota.week_reset, 0);
+        // cycleTokens is the cursor month window's per-window token (authoritative cloud snapshot).
+        assert_eq!(quota.month_tokens, 9_200_000);
+
+        // 配额能成功而事件接口临时失败。省略 events 必须只更新配额，不能把真实 token 清零。
+        let quota_only = serde_json::json!({
+            "quota": {"percent": 44.0, "resetsAtMs": 1_785_513_540_000_i64}
+        })
+        .to_string();
+        let resp = ureq::post(&format!("http://127.0.0.1:{port}/api/cursor-usage"))
+            .set("Content-Type", "application/json")
+            .send_string(&quota_only)
+            .expect("POST quota-only cursor-usage");
+        assert_eq!(resp.status(), 200);
+        let snap = store.lock().unwrap().usage.snapshot();
+        let cursor = snap["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["id"] == "cursor")
+            .expect("quota-only push 不应清掉 cursor token");
+        assert_eq!(cursor["d"], 86_797 + 178_940);
+        let q = store.lock().unwrap().quota_usage_for("cursor").unwrap();
+        assert_eq!(q.month_used, 44.0);
+        // No cycleTokens in this push (event/quota-only round): the last snapshot must be kept,
+        // not cleared — same billing cycle, so the count carries.
+        assert_eq!(q.month_tokens, 9_200_000);
     }
 
     #[test]
@@ -248,5 +339,68 @@ mod tests {
         assert_eq!(q.h5_used, 70.0);
         assert_eq!(q.week_used, 40.0);
         assert!(q.week_reset > 1_784_000_000, "重置时刻应解析成 epoch 秒");
+    }
+
+    /// 真实链路上的坑：claude.ai 的 usage 响应不是每次都带 weekly。
+    /// 以前整个 QuotaUsage 覆盖写入，于是一次 session-only 的推送就把已知的周配额抹成 0/0，
+    /// 周配额那行消失 —— 每 30 分钟可能抹一次。用户机器上抓到的 quota.json 正是
+    /// {h5_used: 64.0, week_used: 0.0, week_reset: 0}。
+    #[test]
+    fn claude_session_only_push_keeps_the_known_weekly() {
+        let store = Arc::new(Mutex::new(Store::new()));
+        let port = start(store.clone(), &[7931, 7933, 7937]).expect("bind a test port");
+        let post = |body: String| {
+            ureq::post(&format!("http://127.0.0.1:{port}/api/claude-usage"))
+                .set("Content-Type", "application/json")
+                .send_string(&body)
+                .expect("POST claude-usage")
+        };
+
+        // 先来一次两个窗口都有的完整推送
+        post(serde_json::json!({
+            "session": {"percent": 70, "resetsAt": "2026-07-15T17:49:59.862690+00:00"},
+            "weekly":  {"percent": 40, "resetsAt": "2026-07-18T16:59:59.696362+00:00"}
+        })
+        .to_string());
+        // 再来一次只有 session 的（weekly 组这次没返回）
+        post(serde_json::json!({
+            "session": {"percent": 64, "resetsAt": "2026-07-15T19:09:59.000000+00:00"}
+        })
+        .to_string());
+
+        let q = store
+            .lock()
+            .unwrap()
+            .quota_usage_for("claude_code")
+            .expect("claude_code 应有 quota_usage");
+        assert_eq!(q.h5_used, 64.0, "session 应该更新成新值");
+        assert_eq!(q.week_used, 40.0, "这次没报 weekly，就不该动它");
+        assert!(q.week_reset > 1_784_000_000, "周的重置时刻也不该被抹掉");
+    }
+
+    /// 反过来也一样：只报 weekly 时，别把 session 抹了。
+    #[test]
+    fn claude_weekly_only_push_keeps_the_known_session() {
+        let store = Arc::new(Mutex::new(Store::new()));
+        let port = start(store.clone(), &[7941, 7943, 7947]).expect("bind a test port");
+        let post = |body: String| {
+            ureq::post(&format!("http://127.0.0.1:{port}/api/claude-usage"))
+                .set("Content-Type", "application/json")
+                .send_string(&body)
+                .expect("POST claude-usage")
+        };
+        post(serde_json::json!({
+            "session": {"percent": 70, "resetsAt": "2026-07-15T17:49:59.862690+00:00"},
+            "weekly":  {"percent": 40, "resetsAt": "2026-07-18T16:59:59.696362+00:00"}
+        })
+        .to_string());
+        post(serde_json::json!({
+            "weekly": {"percent": 55, "resetsAt": "2026-07-18T16:59:59.696362+00:00"}
+        })
+        .to_string());
+
+        let q = store.lock().unwrap().quota_usage_for("claude_code").unwrap();
+        assert_eq!(q.week_used, 55.0);
+        assert_eq!(q.h5_used, 70.0, "这次没报 session，就不该动它");
     }
 }

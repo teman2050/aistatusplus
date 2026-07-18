@@ -20,6 +20,7 @@ pub fn hook_client_main(tool: &str) {
 }
 
 use config::{Config, ConfigDir, ConfigState};
+use relay_client::{RelayCache, RelaySummary};
 
 /// The event store, exposed to commands so config changes can restart the
 /// device API without threading the Arc through every call site.
@@ -301,6 +302,27 @@ fn get_config(state: State<ConfigState>) -> Config {
     state.0.lock().unwrap().clone()
 }
 
+/// This machine as one node, shaped exactly like a relay node (see relay_client::node_body).
+/// The full view renders it directly, so with no relay configured it still shows this computer
+/// instead of an empty board.
+#[tauri::command]
+fn get_local_node(state: State<ConfigState>, store: State<StoreState>) -> serde_json::Value {
+    let (id, name) = {
+        let c = state.0.lock().unwrap();
+        (c.node_id.clone(), c.node_name.clone())
+    };
+    let mut body = relay_client::node_body(&store.0, &id, &name);
+    body["online"] = serde_json::json!(true); // it's us; we're by definition reporting right now
+    body
+}
+
+/// Last aggregate pulled from the relay (see relay_client::start_pull). Reads a cache, so it
+/// returns immediately even when the relay is slow or unreachable.
+#[tauri::command]
+fn get_relay_summary(cache: State<RelayCache>) -> RelaySummary {
+    cache.0.lock().unwrap().clone()
+}
+
 #[tauri::command]
 fn set_config(
     app: tauri::AppHandle,
@@ -309,6 +331,15 @@ fn set_config(
     store: State<StoreState>,
     config: Config,
 ) {
+    // view_mode is the source of truth; `compact` is only a mirror kept for older builds.
+    let mut config = config;
+    // node_id is backend-owned. A settings surface can briefly hold frontend defaults before
+    // get_config returns; never let that race erase the generated id and break relay reports.
+    if config.node_id.trim().is_empty() {
+        config.node_id = state.0.lock().unwrap().node_id.clone();
+    }
+    config.view_mode = config::normalize_view_mode(&config.view_mode, config.compact);
+    config.compact = config.view_mode == "compact";
     config::save(&dir.0, &config);
     let (launch_changed, claude_changed, codex_changed, cursor_changed, device_changed) = {
         let mut cur = state.0.lock().unwrap();
@@ -368,6 +399,8 @@ pub fn run() {
             quit_app,
             get_lan_ip,
             get_api_port,
+            get_local_node,
+            get_relay_summary,
             record_window_diag
         ])
         .setup(move |app| {
@@ -394,6 +427,9 @@ pub fn run() {
             watcher::start(store.clone());
             net::start(store.clone(), cfg.clone());
             relay_client::start(store.clone(), cfg.clone());
+            let relay_cache = Arc::new(Mutex::new(RelaySummary::default()));
+            relay_client::start_pull(cfg.clone(), relay_cache.clone());
+            app.manage(RelayCache(relay_cache));
             claude::start(store.clone());
             codex::start(store.clone());
             device::apply(

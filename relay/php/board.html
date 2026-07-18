@@ -30,8 +30,15 @@
   .hbtn:hover{border-color:var(--hair2);background:#2a2f3d}
 
   .wrap{width:100%;max-width:none;height:calc(100dvh - var(--header-h));margin:0;padding:var(--shell-pad);display:flex;flex-direction:column;overflow:hidden}
-  .dashboard-grid{flex:1;min-height:0;display:grid;grid-template-columns:minmax(0,24fr) minmax(0,27fr) minmax(0,49fr);grid-template-areas:"tasks quota usage";gap:var(--grid-gap);align-items:stretch}
-  .dashboard-grid.usage-hidden{grid-template-columns:minmax(0,47fr) minmax(0,53fr);grid-template-areas:"tasks quota"}
+  /* 两栏：左边「当前任务 + 配额」上下叠，右边 Token 用量占满。
+     行高 1fr / auto 是有讲究的：配额只有每个 AI 一张卡（高度基本固定），让它贴着内容；
+     当前任务才是会长的那个（设备 × 工具 × 任务），把剩下的高度都给它 —— 空白留在一个
+     本来就会被填满的列表里，而不是杵在一张只有三行的卡片下面。 */
+  .dashboard-grid{flex:1;min-height:0;display:grid;grid-template-columns:minmax(0,32fr) minmax(0,68fr);grid-template-rows:minmax(0,1fr) minmax(0,auto);grid-template-areas:"tasks usage" "quota usage";gap:var(--grid-gap);align-items:stretch}
+  /* 配额卡多到吃掉半屏时就自己滚（#quota overflow:auto），不许把当前任务挤没 */
+  .quota-panel{max-height:52vh}
+  .dashboard-grid.usage-hidden{grid-template-columns:minmax(0,47fr) minmax(0,53fr);grid-template-rows:minmax(0,1fr);grid-template-areas:"tasks quota"}
+  .dashboard-grid.usage-hidden .quota-panel{max-height:none}
   .panel{min-width:0;min-height:0;background:var(--card);border:1px solid var(--hair);border-radius:var(--compact-radius);padding:var(--panel-pad);display:flex;flex-direction:column;overflow:hidden}
   .panel-title{flex:none;margin:0 0 6px;font-size:13px;line-height:18px;font-weight:650;letter-spacing:.2px}
   .task-panel{grid-area:tasks}
@@ -138,6 +145,8 @@
   .quota-metric .label{display:block;color:var(--dim2);font-size:9px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   .quota-metric .value{display:block;color:var(--fg);font-size:11px;line-height:15px;font-weight:650;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
   .quota-metric .reset{display:block;color:var(--dim2);font-size:8px;line-height:11px;margin-top:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  /* 本配额窗口期内烧掉的 token（跨机相加）—— 与卡片外「本月 Token」的自然月台账口径不同 */
+  .quota-metric .wtok{display:block;color:var(--dim);font-size:9px;line-height:12px;font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   .quota-blocks{border-top:1px solid var(--hair);margin-top:6px;padding-top:5px}
   .quota-blocks h4{margin:0 0 3px;color:var(--red);font-size:10px;font-weight:650}
   .quota-block{display:flex;align-items:baseline;gap:4px;color:var(--dim);padding:2px 0;min-width:0;font-size:10px}
@@ -205,8 +214,9 @@
   @media(max-width:720px){
     #dash{height:auto;min-height:100dvh;overflow:visible}
     .wrap{height:auto;min-height:calc(100dvh - var(--header-h));padding:8px;overflow:visible}
-    .dashboard-grid,.dashboard-grid.usage-hidden{display:grid;grid-template-columns:minmax(0,1fr);grid-template-areas:"tasks" "quota" "usage";overflow:visible}
+    .dashboard-grid,.dashboard-grid.usage-hidden{display:grid;grid-template-columns:minmax(0,1fr);grid-template-rows:auto;grid-template-areas:"tasks" "quota" "usage";overflow:visible}
     .panel,.usage{height:auto;overflow:visible}
+    .quota-panel,.dashboard-grid.usage-hidden .quota-panel{max-height:none}
     #list,#quota{overflow:visible}
   }
   @media(max-width:640px){
@@ -272,52 +282,87 @@
 
 <script>
 // ===== i18n / status.ts 移植（与桌面 AI status 一致）=====
-const T={online:"在线",lost:"失联，等待恢复",q_throttled:"服务限流，重试中",working:"处理中",waiting_input:"等待输入",failed:"执行失败",net_down:"断网",net_flaky:"网络抖动",q_5h:"5h配额",q_weekly:"周配额",q_generic:"配额",q_reached:"用完",q_left:"还剩"};
+const T={online:"在线",lost:"失联，等待恢复",q_throttled:"服务限流，重试中",working:"处理中",waiting_input:"等待输入",failed:"执行失败",net_down:"断网",net_flaky:"网络抖动",q_5h:"5h配额",q_weekly:"周配额",q_generic:"配额",q_reached:"用完",q_left:"还剩",q_restored:"额度已恢复"};
 const GLYPHS={running:"▶",waiting:"?",error:"×",done_event:"✓",paused:"‖",stale:"⇄"};
 const BADGE_ORDER=["error","waiting","paused","running","stale","done_event"];
 const TOOL_ACCENTS={claude_code:"#d97757",codex:"#727bf7",cursor:"#9b9ea6"};
 const toolAccent=id=>TOOL_ACCENTS[id]||"#6b6e75";
+// 显示名。上报载荷里只有【正在连着的】工具带 tool_name，usage 账本里只有 id ——
+// Codex 没开的时候，它的本月用量还在，名字却成了 "codex"。所以认这张表，
+// 再退回节点报的名字 / 用量曲线的名字（中转 usage-names.json 记着），最后才是 id。
+const TOOL_NAMES={claude_code:"Claude Code",codex:"Codex",cursor:"Cursor"};
+const TOOL_ORDER=["claude_code","codex","cursor"];
+const toolIdOf=tool=>String(tool?.tool_id||tool?.id||"");
+function compareToolItems(a,b){const ai=toolIdOf(a),bi=toolIdOf(b),ar=TOOL_ORDER.indexOf(ai),br=TOOL_ORDER.indexOf(bi),ax=ar<0?TOOL_ORDER.length:ar,bx=br<0?TOOL_ORDER.length:br;return ax-bx||ai.localeCompare(bi);}
+function orderedTools(tools){return(Array.isArray(tools)?[...tools]:[]).sort(compareToolItems);}
+function seriesName(id){const t=((usageData&&usageData.tools)||[]).find(x=>x&&x.id===id);return t&&t.name&&t.name!==id?t.name:"";}
+const toolName=(id,reported)=>TOOL_NAMES[id]||reported||seriesName(id)||id;
 function taskText(t){if(t.visible_status==="stale")return T.lost;if(t.visible_status==="paused")return T.q_throttled;if(t.summary)return t.summary;if(t.visible_status==="running")return T.working;if(t.visible_status==="waiting")return T.waiting_input;if(t.visible_status==="error")return T.failed;return"";}
 function formatTokens(n){if(n==null)return"";if(n>=1e6)return(n/1e6).toFixed(1)+"m";if(n>=1e3)return(n/1e3).toFixed(1)+"k";return String(n);}
 function formatElapsed(x){const h=Math.floor(x/3600),m=Math.floor((x%3600)/60),s=Math.floor(x%60),mm=String(m).padStart(2,"0"),ss=String(s).padStart(2,"0");return h>0?`${h}:${mm}:${ss}`:`${mm}:${ss}`;}
 function parseResetToMs(r,now){const m=String(r).trim().match(/^(\d{1,2})(?::(\d{2}))?\s*(am|pm)?$/i);if(!m)return null;let h=parseInt(m[1],10);const mi=m[2]?parseInt(m[2],10):0,ap=(m[3]||"").toLowerCase();if(ap==="pm"&&h<12)h+=12;if(ap==="am"&&h===12)h=0;const d=new Date(now);d.setHours(h,mi,0,0);let tg=d.getTime(),p=false;if(tg<=now){tg+=864e5;p=tg-now>6*36e5;}return{target:tg,passed:p};}
-function formatQuotaRow(hint,now){const[k,r]=String(hint).split("|");const lb=k==="weekly"?T.q_weekly:k==="session"?T.q_5h:T.q_generic;if(!r)return`${lb} ${T.q_reached}`;const res=parseResetToMs(r,now);if(res===null)return`${lb} · ${r}`;const tot=res.passed?0:Math.max(0,Math.floor((res.target-now)/6e4)),h=Math.floor(tot/60),mm=tot%60,cd=h>0?`${h}h${mm}m`:`${mm}m`,cl=new Date(res.target).toLocaleTimeString([],{hour:"2-digit",minute:"2-digit",hour12:false});return`${lb} · ${T.q_left} ${cd} · ${cl}`;}
-function quotaWarnings(u,now){const pl=v=>Math.max(0,Math.min(100,Math.floor(100-v)));const w=(v,re,lb,kd)=>{const p=pl(v);if(p>20)return null;const ms=re*1000;if(re>0&&ms<=now)return null;let t=`${lb} ${p}%`;if(re>0){t+=" · "+(kd==="clock"?new Date(ms).toLocaleTimeString([],{hour:"2-digit",minute:"2-digit",hour12:false}):new Date(ms).toLocaleDateString([],{month:"short",day:"numeric"}));}return{text:t,pct:p};};const h5=w(u.h5_used,u.h5_reset,"5h","clock"),wk=w(u.week_used,u.week_reset,T.q_weekly.replace(/配额/,""),"date");if(wk&&wk.pct<=0)return[wk];return[h5,wk].filter(Boolean);}
+function formatQuotaCountdown(totalMin){const n=Math.max(0,Math.ceil(totalMin));if(n>=1440)return`${Math.floor(n/1440)}d${String(Math.floor((n%1440)/60)).padStart(2,"0")}h`;if(n>=60)return`${Math.floor(n/60)}h${String(n%60).padStart(2,"0")}m`;return`${n}m`;}
+function formatEpochCountdown(epoch,now=Date.now()){const n=Number(epoch);if(!(n>0))return"";const remain=n*1000-now;if(remain<=0)return T.q_restored;return`${T.q_left} ${formatQuotaCountdown(Math.ceil(remain/6e4))}`;}
+function formatResetDate(epoch){const n=Number(epoch);if(!(n>0))return"";const d=new Date(n*1000);if(Number.isNaN(d.getTime()))return"";return`${d.getMonth()+1}/${d.getDate()}`;}
+function formatEpochReset(epoch,now=Date.now()){const countdown=formatEpochCountdown(epoch,now);if(!countdown)return"";const date=formatResetDate(epoch);return date?`${date} · ${countdown}`:countdown;}
+function formatQuotaRow(hint,now){const[k,r]=String(hint).split("|");const lb=k==="weekly"?T.q_weekly:k==="session"?T.q_5h:T.q_generic;if(!r)return`${lb} ${T.q_reached}`;const res=parseResetToMs(r,now);if(res===null)return`${lb} · ${T.q_reached}`;if(res.passed)return`${lb} · ${T.q_restored}`;return`${lb} · ${formatEpochReset(Math.floor(res.target/1000),now)}`;}
+function quotaWarnings(u,now){const pl=v=>Math.max(0,Math.min(100,Math.floor(100-v)));const w=(v,re,lb)=>{const p=pl(v);if(p>20)return null;const ms=re*1000;if(re>0&&ms<=now)return null;let t=`${lb} ${p}%`;const reset=formatEpochReset(re,now);if(reset)t+=` · ${reset}`;return{text:t,pct:p};};const h5=w(u.h5_used,u.h5_reset,"5h"),wk=w(u.week_used,u.week_reset,T.q_weekly.replace(/配额/,""));if(wk&&wk.pct<=0)return[wk];return[h5,wk].filter(Boolean);}
 function toolBadge(tasks,net){for(const s of BADGE_ORDER)if(tasks.some(t=>t.visible_status===s))return{glyph:GLYPHS[s],cls:s};if(net==="down")return{glyph:"⇄",cls:"net-down"};if(net==="flaky")return{glyph:"⇄",cls:"net-flaky"};return{glyph:"",cls:"online"};}
 const esc=v=>String(v??"").replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;"}[c]));
 const icon=(cls,g)=>`<span class="status-icon ${esc(cls)}">${g}</span>`;
 function taskRow(t){const tok=(t.tokens!=null)?`<span class="task-tokens">${formatTokens(t.tokens)}</span>`:"";return`<div class="task-row">${icon(t.visible_status,GLYPHS[t.visible_status]||"")}<span class="task-name" title="${esc(t.workspace)}">${esc(t.workspace)}</span><div class="marquee"><span class="marquee-inner">${esc(taskText(t))}</span></div>${tok}<span class="task-time">${formatElapsed(t.elapsed_seconds||0)}</span></div>`;}
 function toolSection(tool,tasks,net,now){const stl=`--accent:${toolAccent(tool.tool_id)}`;const netRow=net!=="ok"?`<div class="task-row">${icon(net==="down"?"net-down":"net-flaky","⇄")}<span class="idle-text">${net==="down"?T.net_down:T.net_flaky}</span></div>`:"";if(tool.quota)return`<section class="tool-section" style="${stl}"><div class="tool-header"><span class="tool-name">${esc(tool.tool_name)}</span><span class="tool-quota-blocked"><span class="quota-icon">◷</span><span class="quota-text">${esc(formatQuotaRow(tool.quota,now))}</span></span></div>${netRow}</section>`;const wn=tool.quota_usage?quotaWarnings(tool.quota_usage,now):[];const wh=wn.length?`<span class="tool-quota-warnings">${wn.map((w,i)=>(i?" / ":"")+esc(w.text)).join("")}</span>`:"";const body=tasks.length?tasks.map(taskRow).join(""):(net==="ok"?`<div class="task-row">${icon("online","")}<span class="idle-text">${T.online}</span></div>`:"");return`<section class="tool-section" style="${stl}"><div class="tool-header"><span class="tool-name">${esc(tool.tool_name)}</span>${wh}</div>${netRow}${body}</section>`;}
 function toolCompact(tool,tasks,net){const b=toolBadge(tasks,net);return`<div class="compact-row" style="--accent:${toolAccent(tool.tool_id)}">${icon(b.cls,b.glyph)}<span class="tool-name">${esc(tool.tool_name)}</span></div>`;}
-function stableQuotaLast(tools){const list=Array.isArray(tools)?tools:[];return list.filter(t=>!t?.quota).concat(list.filter(t=>t?.quota));}
-function deviceNode(n,now){const tools=stableQuotaLast(n.tools),tasks=n.tasks||[],net=n.network||"ok";const byTool=id=>tasks.filter(t=>t.tool_id===id);const body=tools.length?tools.map(tl=>collapsed?toolCompact(tl,byTool(tl.tool_id),net):toolSection(tl,byTool(tl.tool_id),net,now)).join(""):`<div class="tool-section"><span class="idle-text">还没检测到 AI 工具</span></div>`;const del=manageOn?`<span class="x" data-del="${esc(n.id)}" title="删除此电脑">✕</span>`:"";return`<div class="dev"><div class="dev-head"><span class="d ${n.online?'':'off'}"></span><span class="nm">${esc(n.name||n.id)}</span>${n.online?'':'<span class="off">离线</span>'}${del}</div><div class="dev-body">${body}</div></div>`;}
+function deviceNode(n,now){const tools=orderedTools(n.tools),tasks=n.tasks||[],net=n.network||"ok";const byTool=id=>tasks.filter(t=>t.tool_id===id);const body=tools.length?tools.map(tl=>collapsed?toolCompact(tl,byTool(tl.tool_id),net):toolSection(tl,byTool(tl.tool_id),net,now)).join(""):`<div class="tool-section"><span class="idle-text">还没检测到 AI 工具</span></div>`;const del=manageOn?`<span class="x" data-del="${esc(n.id)}" title="删除此电脑">✕</span>`:"";return`<div class="dev"><div class="dev-head"><span class="d ${n.online?'':'off'}"></span><span class="nm">${esc(n.name||n.id)}</span>${n.online?'':'<span class="off">离线</span>'}${del}</div><div class="dev-body">${body}</div></div>`;}
 function applyMarquees(){document.querySelectorAll(".marquee").forEach(o=>{const i=o.querySelector(".marquee-inner");if(i&&i.scrollWidth>o.clientWidth+2&&!o.classList.contains("scrolling")){o.classList.add("scrolling");const d=i.cloneNode(true);d.setAttribute("aria-hidden","true");o.appendChild(d);}});}
 
 function aggregateQuota(nodes){
   const byId=new Map(), blocked=[];
-  const get=(id,name)=>{if(!byId.has(id))byId.set(id,{id,name:name||id,h5:null,week:null,monthTokens:0,hasMonth:false});const x=byId.get(id);if((!x.name||x.name===x.id)&&name)x.name=name;return x;};
-  const takeMax=(slot,pct,reset)=>{if(pct==null||pct==="")return slot;const n=Number(pct);if(!Number.isFinite(n))return slot;const r=Number(reset);if(!slot||n>slot.percent||(n===slot.percent&&Number.isFinite(r)&&r>(slot.reset||0)))return{percent:n,reset:Number.isFinite(r)?r:0};return slot;};
+  const get=(id,name)=>{if(!byId.has(id))byId.set(id,{id,name:toolName(id,name),h5:null,week:null,month:null,monthTokens:0,hasMonth:false});const x=byId.get(id);x.name=toolName(id,name||x.name);return x;};
+  // used=0 且 reset=0 = 这个 AI【没有这种窗口】（Claude 没有月、Cursor 没有 5h/周），
+  // 不是「用了 0%」—— 画成「已用 0%」就是凭空发明一个官方不存在的额度。
+  // 真实的 0%（比如刚进新的计费周期）一定带着 reset 时刻，不会被这条挡掉。
+  // used/reset 取最高%（并列时较新的 reset 胜）；token 各机各计各的：同一窗口(相同 reset)相加，换了新窗口取其自身的量。
+  const takeMax=(slot,pct,reset,tok)=>{if(pct==null||pct==="")return slot;const n=Number(pct);if(!Number.isFinite(n)||n<0)return slot;const r=Number(reset);const rr=Number.isFinite(r)?r:0;const tk=Number(tok);const tt=Number.isFinite(tk)&&tk>0?tk:0;if(n===0&&rr<=0)return slot;if(!slot)return{percent:n,reset:rr,tokens:tt};if(rr===slot.reset)return{percent:Math.max(n,slot.percent),reset:slot.reset,tokens:(slot.tokens||0)+tt};if(n>slot.percent||(n===slot.percent&&rr>(slot.reset||0)))return{percent:n,reset:rr,tokens:tt};return slot;};
   (Array.isArray(nodes)?nodes:[]).forEach(node=>{
-    (Array.isArray(node?.tools)?node.tools:[]).forEach(tool=>{
-      const id=String(tool?.tool_id||"");if(!id)return;const row=get(id,tool.tool_name);
-      const q=tool.quota_usage;if(q&&typeof q==="object"){
-        row.h5=takeMax(row.h5,q.h5_used,q.h5_reset);
-        row.week=takeMax(row.week,q.week_used,q.week_reset);
+    // 常驻配额水位：与「此刻这个工具开着没」无关。tools[] 只有连着的工具，
+    // Codex 关了它的周额度不该从看板上消失。老版本桌面端没有这个字段，下面的
+    // tools[].quota_usage 就是它们的来源。
+    const resident=(node&&typeof node.quota_usage==="object"&&node.quota_usage)||{};
+    const toolById=new Map();
+    (Array.isArray(node?.tools)?node.tools:[]).forEach(tool=>{const id=String(tool?.tool_id||"");if(id)toolById.set(id,tool);});
+    // 关键：每台机器每个工具只取【一份】额度读数（常驻优先，回退到连接中的工具副本）。
+    // 同一份 quota_usage 会同时出现在顶层常驻表和 tools[].quota_usage 里，reset 相同 ——
+    // 若两处各并一次，token 的「同窗口相加」会把这一台机器的用量重复计两遍。
+    const ids=new Set([...Object.keys(resident),...toolById.keys()]);
+    ids.forEach(id=>{
+      const tool=toolById.get(id);
+      const rq=(resident[id]&&typeof resident[id]==="object")?resident[id]:null;
+      const q=rq||((tool&&tool.quota_usage&&typeof tool.quota_usage==="object")?tool.quota_usage:null);
+      const row=get(id,tool?tool.tool_name:undefined);
+      if(q){
+        row.h5=takeMax(row.h5,q.h5_used,q.h5_reset,q.h5_tokens);
+        row.week=takeMax(row.week,q.week_used,q.week_reset,q.week_tokens);
+        row.month=takeMax(row.month,q.month_used,q.month_reset,q.month_tokens);
       }
-      if(tool.quota)blocked.push({id,name:row.name,device:node.name||node.id||"未知电脑",quota:String(tool.quota)});
+      if(tool&&tool.quota)blocked.push({id,name:row.name,device:node.name||node.id||"未知电脑",quota:String(tool.quota)});
     });
     (Array.isArray(node?.usage?.tools)?node.usage.tools:[]).forEach(tool=>{
       const id=String(tool?.id||"");if(!id)return;const row=get(id,tool.name);
       if(tool.m!=null&&tool.m!==""){const m=Number(tool.m);if(Number.isFinite(m)&&m>=0){row.monthTokens+=m;row.hasMonth=true;}}
     });
   });
-  return{tools:[...byId.values()].filter(t=>t.h5||t.week||t.hasMonth),blocked};
+  const tools=orderedTools([...byId.values()].filter(t=>t.h5||t.week||t.month||t.hasMonth));
+  blocked.sort((a,b)=>compareToolItems(a,b)||String(a.device).localeCompare(String(b.device)));
+  return{tools,blocked};
 }
-function formatQuotaReset(epoch){const n=Number(epoch);if(!(n>0))return"";const d=new Date(n*1000);if(Number.isNaN(d.getTime()))return"";return d.toLocaleString([],{month:"numeric",day:"numeric",hour:"2-digit",minute:"2-digit",hour12:false});}
-function quotaMetric(label,slot){if(!slot)return"";const pct=Math.max(0,Math.min(100,Math.round(slot.percent)));const reset=formatQuotaReset(slot.reset);return`<div class="quota-metric"><span class="label">${esc(label)}</span><span class="value">已用 ${pct}%</span>${reset?`<span class="reset">${esc(reset)} 重置</span>`:""}</div>`;}
+function formatQuotaReset(epoch){return formatEpochReset(epoch);}
+function quotaMetric(label,slot){if(!slot)return"";const pct=Math.max(0,Math.min(100,Math.round(slot.percent)));const reset=formatQuotaReset(slot.reset);const tok=(slot.tokens>0)?formatTokens(slot.tokens):"";return`<div class="quota-metric"><span class="label">${esc(label)}</span><span class="value">已用 ${pct}%</span>${reset?`<span class="reset">${esc(reset)}</span>`:""}${tok?`<span class="wtok">本期 ${esc(tok)}</span>`:""}</div>`;}
 function renderQuota(){
   const q=aggregateQuota(last.nodes||[]);
-  const toolRows=q.tools.map(t=>{const metrics=quotaMetric("5h 配额",t.h5)+quotaMetric("周配额",t.week)+(t.hasMonth?`<div class="quota-metric"><span class="label">本月 Token</span><span class="value">${formatTokens(t.monthTokens)||0}</span></div>`:"");return`<div class="quota-tool" style="--accent:${toolAccent(t.id)}"><div class="quota-tool-head">${esc(t.name||t.id)}</div><div class="quota-metrics">${metrics}</div></div>`;}).join("");
+  // 每个 AI 只出它真实存在的额度窗口：Claude=5h+周，Codex=周，Cursor=月（按月计费）。
+  // 「本月 Token」是用量不是额度，排在额度之后。
+  const toolRows=q.tools.map(t=>{const metrics=quotaMetric("5h 配额",t.h5)+quotaMetric("周配额",t.week)+quotaMetric("月配额",t.month)+(t.hasMonth?`<div class="quota-metric"><span class="label">本月 Token</span><span class="value">${formatTokens(t.monthTokens)||0}</span></div>`:"");return`<div class="quota-tool" style="--accent:${toolAccent(t.id)}"><div class="quota-tool-head">${esc(t.name||t.id)}</div><div class="quota-metrics">${metrics}</div></div>`;}).join("");
   const tools=toolRows?`<div class="quota-list">${toolRows}</div>`:"";
   const blocks=q.blocked.length?`<div class="quota-blocks"><h4>当前阻断</h4>${q.blocked.map(b=>`<div class="quota-block"><span class="name">${esc(b.name)}</span><span class="device">${esc(b.device)}</span><span class="reason">${esc(formatQuotaRow(b.quota,Date.now()))}</span></div>`).join("")}</div>`:"";
   $("quota").innerHTML=tools+blocks||`<div class="empty">还没有配额或本月 Token 数据。</div>`;
@@ -476,7 +521,7 @@ async function loadUsage(){
 }
 function renderUsage(){
   const u=usageData; if(!u||!u.ok) return;
-  const days=u.days||[], tools=u.tools||[], totals=u.totals||[];
+  const days=u.days||[], tools=orderedTools(u.tools), totals=u.totals||[];
   const rng=[7,30,90].map(d=>`<button data-d="${d}" class="${d===usageDays?"on":""}">${d}天</button>`).join("");
   const head=`<div class="top"><h3>Token 用量</h3><span class="sum">${usageDays}天共 ${formatTokens(u.sum||0)}</span><span class="rng">${rng}</span></div>`;
 
@@ -537,12 +582,12 @@ function renderUsage(){
 // 周额度对比：本周已用（精确）+ 周%（Claude/Codex）+ 反推的 ≈周额度（估算）+ 滚动7日折线
 function renderWeekly(){
   const w=usageWeekly; if(!w||!w.ok||!(w.tools||[]).length) return "";
-  const days=w.days||[], tools=w.tools||[];
+  const days=w.days||[], tools=orderedTools(w.tools);
   const rows=tools.map(t=>{
     const c=toolAccent(t.id);
     const ceil = t.ceiling!=null ? "≈"+formatTokens(t.ceiling) : "—";
     const pct = t.wkPct>0 ? t.wkPct+"%" : "—";
-    const reset = t.resetAt>0 ? new Date(t.resetAt*1000).toLocaleDateString([],{month:"numeric",day:"numeric"}) : "";
+    const reset = t.resetAt>0 ? formatEpochReset(t.resetAt) : "";
     return `<tr><td><span class="wk-k" style="background:${c}"></span>${esc(t.name||t.id)}</td>
       <td class="num">${formatTokens(t.used7d)||0}</td><td class="num">${pct}</td>
       <td class="num strong">${ceil}</td><td class="wk-r">${reset}</td></tr>`;

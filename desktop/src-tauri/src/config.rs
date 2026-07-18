@@ -18,7 +18,10 @@ pub struct Config {
     #[serde(default)]
     pub menubar_progress: bool, // show progress rings in the menu bar (max 4)
     #[serde(default)]
-    pub compact: bool, // floating widget compact (collapsed) mode: no title, one row per tool
+    pub compact: bool, // legacy mirror of view_mode == "compact"; kept so an older build downgrades cleanly
+    // Absent (older config) deserializes to "", which `normalize_view_mode` resolves from `compact`.
+    #[serde(default)]
+    pub view_mode: String, // floating widget: "normal" | "compact" | "full"
     #[serde(default = "default_lang")]
     pub language: String, // "auto" | "zh" | "en"
     #[serde(default = "default_true")]
@@ -33,10 +36,15 @@ pub struct Config {
     pub device_api_port: u16,
     #[serde(default)]
     pub device_api_token: String, // optional; empty = no auth on the device API
+    // Fixed in the UI; kept internal so tests and legacy config can still deserialize cleanly.
+    #[serde(default = "default_relay_url", skip_serializing)]
+    pub relay_url: String,
     #[serde(default)]
-    pub relay_url: String, // cloud relay base URL (e.g. https://aistatusplus.whereismytoken.com); empty = push off
-    #[serde(default)]
-    pub relay_token: String, // report token sent to the relay (X-Token)
+    pub relay_token: String, // one X-Token for both reporting and reading the aggregate
+    // Upgrade-only compatibility: old builds persisted a second read-token field. It is accepted
+    // once during deserialization, migrated into `relay_token`, and never written back out.
+    #[serde(default, rename = "relay_read_token", skip_serializing)]
+    pub legacy_relay_read_token: String,
     #[serde(default)]
     pub node_id: String, // stable per-machine id; generated once on first run
     #[serde(default = "default_node_name")]
@@ -47,12 +55,32 @@ fn default_lang() -> String {
     "auto".to_string()
 }
 
+fn default_view_mode() -> String {
+    "normal".to_string()
+}
+
+/// The floating widget's three views. Anything else on disk (older build, hand-edited file)
+/// falls back to the legacy `compact` flag rather than rendering an unknown mode.
+pub fn normalize_view_mode(mode: &str, legacy_compact: bool) -> String {
+    match mode {
+        "normal" | "compact" | "full" => mode.to_string(),
+        _ if legacy_compact => "compact".to_string(),
+        _ => "normal".to_string(),
+    }
+}
+
 fn default_true() -> bool {
     true
 }
 
 fn default_device_port() -> u16 {
     7788
+}
+
+pub const DEFAULT_RELAY_URL: &str = "https://aistatusplus.whereismytoken.com";
+
+fn default_relay_url() -> String {
+    DEFAULT_RELAY_URL.to_string()
 }
 
 fn default_node_name() -> String {
@@ -63,20 +91,18 @@ fn default_node_name() -> String {
         .unwrap_or_else(|| "AIStatus+ node".to_string())
 }
 
-/// Stable per-machine node id. Not secret — only needs to be unique across the user's
-/// machines and stable once generated (persisted). Derived from time+pid+hostname so no
-/// RNG dependency is needed; uniqueness is anchored by the hostname.
+/// Stable per-machine node id. It is deterministic so deleting/recreating app config does not
+/// create another cloud node for the same computer.
 fn generate_node_id() -> String {
     use std::hash::{Hash, Hasher};
-    use std::time::{SystemTime, UNIX_EPOCH};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0)
+    "aistatusplus-node-v1".hash(&mut h);
+    default_node_name().to_ascii_lowercase().hash(&mut h);
+    std::env::var("USERNAME")
+        .or_else(|_| std::env::var("USER"))
+        .unwrap_or_default()
+        .to_ascii_lowercase()
         .hash(&mut h);
-    std::process::id().hash(&mut h);
-    default_node_name().hash(&mut h);
     let a = h.finish();
     a.hash(&mut h);
     let b = h.finish();
@@ -99,6 +125,7 @@ impl Default for Config {
             launch_at_login: false,
             menubar_progress: false,
             compact: false,
+            view_mode: default_view_mode(),
             language: "auto".to_string(),
             claude_hooks: true,
             codex_notify: true,
@@ -106,8 +133,9 @@ impl Default for Config {
             device_api: false,
             device_api_port: 7788,
             device_api_token: String::new(),
-            relay_url: String::new(),
+            relay_url: default_relay_url(),
             relay_token: String::new(),
+            legacy_relay_read_token: String::new(),
             node_id: String::new(),
             node_name: default_node_name(),
         }
@@ -160,9 +188,27 @@ pub fn load(dir: &PathBuf) -> Config {
         .ok()
         .and_then(|s| serde_json::from_str::<Config>(&s).ok())
         .unwrap_or_default();
+    let mut changed = false;
+    // Configs written before view_mode existed only carry `compact`; carry that choice over.
+    config.view_mode = normalize_view_mode(&config.view_mode, config.compact);
+    config.compact = config.view_mode == "compact";
+    // Old dual-token builds stored the aggregate access token separately. That token is the best
+    // single-token choice because the simplified relay accepts it for both report and summary.
+    if !config.legacy_relay_read_token.trim().is_empty() {
+        config.relay_token = config.legacy_relay_read_token.clone();
+        config.legacy_relay_read_token.clear();
+        changed = true;
+    }
+    if config.relay_url != DEFAULT_RELAY_URL {
+        config.relay_url = default_relay_url();
+        changed = true;
+    }
     // Generate and persist a stable node id on first run.
     if config.node_id.is_empty() {
         config.node_id = generate_node_id();
+        changed = true;
+    }
+    if changed {
         save(dir, &config);
     }
     config
@@ -172,5 +218,124 @@ pub fn save(dir: &PathBuf, config: &Config) {
     let _ = fs::create_dir_all(dir);
     if let Ok(s) = serde_json::to_string_pretty(config) {
         let _ = fs::write(config_path(dir), s);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_keeps_known_modes() {
+        for mode in ["normal", "compact", "full"] {
+            assert_eq!(normalize_view_mode(mode, false), mode);
+            assert_eq!(normalize_view_mode(mode, true), mode);
+        }
+    }
+
+    #[test]
+    fn normalize_falls_back_to_the_legacy_compact_flag() {
+        // A config written before view_mode existed deserializes it as "" — the user's compact
+        // choice has to survive the upgrade instead of snapping back to normal.
+        assert_eq!(normalize_view_mode("", true), "compact");
+        assert_eq!(normalize_view_mode("", false), "normal");
+        assert_eq!(normalize_view_mode("bogus", false), "normal");
+    }
+
+    #[test]
+    fn load_migrates_a_legacy_compact_config() {
+        let dir = std::env::temp_dir().join(format!("aistatus-cfg-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            config_path(&dir),
+            r#"{"theme":"dark","floating_visible":true,"opacity":0.95,"always_on_top":true,
+                "tools_enabled":{},"network_probe":true,"compact":true,"node_id":"keep-me"}"#,
+        )
+        .unwrap();
+        let cfg = load(&dir);
+        assert_eq!(cfg.view_mode, "compact");
+        assert!(cfg.compact);
+        assert_eq!(cfg.node_id, "keep-me");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_defaults_a_fresh_config_to_normal() {
+        let dir = std::env::temp_dir().join(format!("aistatus-cfg-new-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let cfg = load(&dir);
+        assert_eq!(cfg.view_mode, "normal");
+        assert!(!cfg.compact);
+        assert!(!cfg.node_id.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn generated_node_id_is_stable_for_the_same_machine() {
+        assert_eq!(generate_node_id(), generate_node_id());
+    }
+
+    #[test]
+    fn load_migrates_two_relay_tokens_to_one_and_drops_the_legacy_key() {
+        let dir = std::env::temp_dir().join(format!("aistatus-cfg-token-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut raw = serde_json::to_value(Config::default()).unwrap();
+        raw["relay_token"] = serde_json::json!("old-push");
+        raw["relay_read_token"] = serde_json::json!("one-token");
+        raw["relay_url"] = serde_json::json!("");
+        raw["node_id"] = serde_json::json!("keep-me");
+        fs::write(config_path(&dir), serde_json::to_string(&raw).unwrap()).unwrap();
+        let cfg = load(&dir);
+        assert_eq!(cfg.relay_token, "one-token");
+        assert!(cfg.legacy_relay_read_token.is_empty());
+        let saved = fs::read_to_string(config_path(&dir)).unwrap();
+        assert!(saved.contains(r#""relay_token": "one-token""#));
+        assert!(!saved.contains("relay_read_token"));
+        assert!(!saved.contains("relay_url"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn every_legacy_relay_url_is_replaced_with_the_fixed_default() {
+        for (index, old_url) in ["", "https://other.example"].iter().enumerate() {
+            let dir = std::env::temp_dir().join(format!(
+                "aistatus-cfg-url-{}-{index}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            let mut raw = serde_json::to_value(Config::default()).unwrap();
+            raw["relay_url"] = serde_json::json!(old_url);
+            raw["node_id"] = serde_json::json!("keep-me");
+            fs::write(config_path(&dir), serde_json::to_string(&raw).unwrap()).unwrap();
+            let cfg = load(&dir);
+            assert_eq!(cfg.relay_url, DEFAULT_RELAY_URL);
+            assert!(!fs::read_to_string(config_path(&dir)).unwrap().contains("relay_url"));
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn unified_relay_token_roundtrip_has_no_second_token_or_address_key() {
+        let mut cfg = Config::default();
+        cfg.relay_token = "one-token".to_string();
+        let serialized = serde_json::to_string(&cfg).unwrap();
+        assert!(serialized.contains(r#""relay_token":"one-token""#));
+        assert!(!serialized.contains("relay_read_token"));
+        assert!(!serialized.contains("relay_url"));
+        let restored: Config = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(restored.relay_token, "one-token");
+        assert_eq!(restored.relay_url, DEFAULT_RELAY_URL);
+    }
+
+    #[test]
+    fn legacy_push_only_token_is_preserved() {
+        let mut raw = serde_json::to_value(Config::default()).unwrap();
+        raw["relay_token"] = serde_json::json!("device-token");
+        let cfg: Config = serde_json::from_value(raw).unwrap();
+        assert_eq!(cfg.relay_token, "device-token");
+        assert!(cfg.legacy_relay_read_token.is_empty());
     }
 }

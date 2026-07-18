@@ -93,6 +93,42 @@ export function collapsedBadges(
   return badges;
 }
 
+/** Compact, locale-neutral duration used everywhere a quota reset is shown. */
+export function formatCountdown(totalMin: number): string {
+  const safeMin = Math.max(0, Math.ceil(totalMin));
+  if (safeMin >= 1440) {
+    return `${Math.floor(safeMin / 1440)}d${String(Math.floor((safeMin % 1440) / 60)).padStart(2, "0")}h`;
+  }
+  if (safeMin >= 60) {
+    return `${Math.floor(safeMin / 60)}h${String(safeMin % 60).padStart(2, "0")}m`;
+  }
+  return `${safeMin}m`;
+}
+
+/** Epoch reset -> one relative phrase. */
+export function formatEpochCountdown(resetEpoch: number, now: number = Date.now()): string {
+  if (!Number.isFinite(resetEpoch) || resetEpoch <= 0) return "";
+  const remainMs = resetEpoch * 1000 - now;
+  if (remainMs <= 0) return t("q_restored");
+  return `${t("q_left")} ${formatCountdown(Math.ceil(remainMs / 60000))}`;
+}
+
+/** Stable local month/day label. It deliberately contains no weekday and no absolute clock. */
+export function formatResetDate(resetEpoch: number): string {
+  if (!Number.isFinite(resetEpoch) || resetEpoch <= 0) return "";
+  const date = new Date(resetEpoch * 1000);
+  if (Number.isNaN(date.getTime())) return "";
+  return `${date.getMonth() + 1}/${date.getDate()}`;
+}
+
+/** Every quota reset shows both its calendar day and its live remaining duration. */
+export function formatEpochReset(resetEpoch: number, now: number = Date.now()): string {
+  const countdown = formatEpochCountdown(resetEpoch, now);
+  if (!countdown) return "";
+  const date = formatResetDate(resetEpoch);
+  return date ? `${date} · ${countdown}` : countdown;
+}
+
 /**
  * Parse "9:30pm" / "3pm" / "15:40" into the next local timestamp it occurs; null if unparseable
  * (e.g. a weekday). These clock hints come from 5h-window limits, so a genuine upcoming reset is
@@ -124,10 +160,9 @@ function parseResetToMs(
 }
 
 /**
- * Tool-level quota row text: shows "countdown + reset time" next to the red clock.
+ * Tool-level quota row text: shows month/day plus one countdown next to the red clock.
  * hint = "session|9:30pm" / "weekly|Monday 9am" / "quota|".
- * Recomputed each poll (~1s) so the countdown is live; when a clock time is parseable it also
- * gives the absolute reset moment.
+ * Recomputed each poll (~1s) so the countdown is live. Absolute clock/weekday text is omitted.
  */
 export function formatQuotaRow(hint: string, now: number = Date.now()): string {
   const [kind, reset] = hint.split("|");
@@ -135,35 +170,19 @@ export function formatQuotaRow(hint: string, now: number = Date.now()): string {
     kind === "weekly" ? t("q_weekly") : kind === "session" ? t("q_5h") : t("q_generic");
   if (!reset) return `${label} ${t("q_reached")}`; // no reset info
   const res = parseResetToMs(reset, now);
-  if (res === null) return `${label} · ${reset}`; // weekday etc. can't count down -> show as-is
-  const totalMin = res.passed ? 0 : Math.max(0, Math.floor((res.target - now) / 60000));
-  const h = Math.floor(totalMin / 60);
-  const mm = totalMin % 60;
-  const cd = h > 0 ? `${h}h${mm}m` : `${mm}m`;
-  const clock = new Date(res.target).toLocaleTimeString([], {
-    hour: "2-digit",
-    minute: "2-digit",
-    hour12: false,
-  });
-  return `${label} · ${t("q_left")} ${cd} · ${clock}`;
+  if (res === null) return `${label} ${t("q_reached")}`;
+  if (res.passed) return `${label} ${t("q_restored")}`;
+  return `${label} · ${formatEpochReset(Math.floor(res.target / 1000), now)}`;
 }
 
-/** Compact mode: countdown + reset time ("2h29m · 15:10"), no label; falls back to "reached" with no reset info. */
+/** Compact mode keeps the same month/day + countdown wording; weekday hints never leak. */
 export function formatQuotaShort(hint: string, now: number = Date.now()): string {
   const [, reset] = hint.split("|");
   if (!reset) return t("q_reached");
   const res = parseResetToMs(reset, now);
-  if (res === null) return reset; // weekday etc. can't count down -> show as-is
-  const totalMin = res.passed ? 0 : Math.max(0, Math.floor((res.target - now) / 60000));
-  const h = Math.floor(totalMin / 60);
-  const mm = totalMin % 60;
-  const cd = h > 0 ? `${h}h${mm}m` : `${mm}m`;
-  const clock = new Date(res.target).toLocaleTimeString([], {
-    hour: "2-digit",
-    minute: "2-digit",
-    hour12: false,
-  });
-  return `${cd} · ${clock}`;
+  if (res === null) return t("q_reached");
+  if (res.passed) return t("q_restored");
+  return formatEpochReset(Math.floor(res.target / 1000), now);
 }
 
 function quotaRemainingPct(used: number): number {
@@ -186,32 +205,19 @@ export function quotaWarnings(
     used: number,
     resetEpoch: number,
     label: string,
-    kind: "clock" | "date",
   ): QuotaWarning | null => {
     const pct = quotaRemainingPct(used);
     if (pct > 20) return null; // warn only when <=20% left
     const resetMs = resetEpoch * 1000;
     if (resetEpoch > 0 && resetMs <= now) return null; // window already reset -> not low anymore
     let text = `${label} ${pct}%`;
-    if (resetEpoch > 0) {
-      const when =
-        kind === "clock"
-          ? new Date(resetMs).toLocaleTimeString([], {
-              hour: "2-digit",
-              minute: "2-digit",
-              hour12: false,
-            })
-          : new Date(resetMs).toLocaleDateString([], {
-              month: "short",
-              day: "numeric",
-            });
-      text += ` · ${when}`;
-    }
+    const reset = formatEpochReset(resetEpoch, now);
+    if (reset) text += ` · ${reset}`;
     return { key, text, remainingPct: pct };
   };
-  const h5 = warningFor("h5", usage.h5_used, usage.h5_reset, "5h", "clock");
+  const h5 = warningFor("h5", usage.h5_used, usage.h5_reset, "5h");
   const weeklyLabel = t("q_weekly").replace(/\s*quota\b/i, "");
-  const weekly = warningFor("weekly", usage.week_used, usage.week_reset, weeklyLabel, "date");
+  const weekly = warningFor("weekly", usage.week_used, usage.week_reset, weeklyLabel);
   if (weekly && weekly.remainingPct <= 0) return [weekly];
   return [h5, weekly].filter((w): w is QuotaWarning => w !== null);
 }

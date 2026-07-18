@@ -157,13 +157,16 @@ impl Usage {
     /// Record a cumulative session watermark and attribute only its new delta to the actual model.
     /// Missing/unsafe model ids are deliberately left out of the model buckets; snapshot() exposes
     /// their difference from the preserved tool total as `unknown`.
+    ///
+    /// Returns the delta that was actually counted, so callers can fold the same tokens into
+    /// other ledgers (the per-quota-window counters) without redoing the watermark math.
     pub fn record_model(
         &mut self,
         tool_id: &str,
         session: &str,
         session_total: u64,
         model: Option<&str>,
-    ) {
+    ) -> u64 {
         self.roll();
         let key = format!("{tool_id}|{session}");
         let seen = now_secs();
@@ -206,6 +209,7 @@ impl Usage {
         if changed {
             self.dirty = true;
         }
+        delta
     }
 
     /// 权威地设定某工具的今日/本月用量（覆盖，不累加）。

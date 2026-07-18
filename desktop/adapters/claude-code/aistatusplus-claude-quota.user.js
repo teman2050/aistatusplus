@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AIStatus+ Claude 额度同步
 // @namespace    aistatusplus
-// @version      1.2
+// @version      1.4
 // @description  在 claude.ai 用你已登录的会话读取「会话/周额度已用 %」，推送给本机 AIStatus+，显示在 Claude Code 下方的额度水位条。cookie 全程不出浏览器。
 // @match        https://claude.ai/*
 // @run-at       document-idle
@@ -69,51 +69,131 @@
     }
   }
 
+  function parseUsageDocument(document) {
+    const roots = [];
+    const addRoot = (value) => {
+      if (value && typeof value === "object" && !Array.isArray(value) && !roots.includes(value)) {
+        roots.push(value);
+      }
+    };
+    addRoot(document);
+    addRoot(document?.usage);
+    addRoot(document?.data);
+    addRoot(document?.data?.usage);
+
+    const percentOf = (value) => {
+      const n = Number(value);
+      return Number.isFinite(n) && n >= 0 && n <= 100 ? n : null;
+    };
+    const windowOf = (value) => {
+      if (!value || typeof value !== "object") return null;
+      const percent = percentOf(
+        value.percent ??
+          value.used_percent ??
+          value.usedPercent ??
+          value.percent_used ??
+          value.percentUsed ??
+          value.utilization,
+      );
+      if (percent == null) return null;
+      const resetsAt =
+        value.resets_at ?? value.resetsAt ?? value.reset_at ?? value.resetAt ?? null;
+      return { percent: Math.round(percent), resetsAt };
+    };
+    const normalizedKind = (limit) =>
+      String(limit?.group ?? limit?.window ?? limit?.type ?? limit?.name ?? limit?.id ?? "")
+        .trim()
+        .toLowerCase()
+        .replace(/[\s-]+/g, "_");
+    const sessionKinds = new Set(["session", "five_hour", "fivehour", "5h"]);
+    const weeklyKinds = new Set(["weekly", "week", "seven_day", "sevenday", "7d"]);
+
+    let session = null;
+    let weekly = null;
+    const fields = new Set();
+    const groups = new Set();
+    for (const usage of roots) {
+      for (const field of Object.keys(usage)) fields.add(field);
+      const limits = Array.isArray(usage.limits) ? usage.limits : [];
+      for (const limit of limits) {
+        const kind = normalizedKind(limit);
+        if (kind) groups.add(kind);
+        const parsed = windowOf(limit);
+        if (!parsed) continue;
+        if (!session && sessionKinds.has(kind)) session = parsed;
+        if (!weekly && weeklyKinds.has(kind)) weekly = parsed;
+      }
+      session ||= windowOf(usage.five_hour ?? usage.fiveHour ?? usage.session);
+      // Model-specific seven_day_opus/sonnet windows are intentionally not accepted here.
+      weekly ||= windowOf(usage.seven_day ?? usage.sevenDay ?? usage.weekly);
+    }
+
+    const payload = {};
+    if (session) payload.session = session;
+    if (weekly) payload.weekly = weekly;
+    return { payload, fields: [...fields].sort(), groups: [...groups].sort() };
+  }
+
   async function readUsage() {
-    // 挑订阅账号那个组（capabilities 含 chat）；额度挂在它下面，不是 API 组
+    // 有些账号同时有个人订阅组织和 API 组织。逐个读取，但始终优先当前 chat 账号；
+    // 宁可只保留它返回的一个真实窗口，也不静默切换到另一个 API 组织或跨账号拼接。
     const orgResponse = await jget("organizations", "/api/organizations");
     const orgs = orgResponse.data;
     const list = Array.isArray(orgs) ? orgs : [];
     log(`organizations 请求成功（状态码 ${orgResponse.status}，组织数量 ${list.length}）`);
-    const org = list.find((o) => (o.capabilities || []).includes("chat")) || list[0];
-    if (!org) {
+    const valid = list.filter((o) => o && typeof o === "object" && o.uuid);
+    if (valid.length === 0) {
       warn("organizations 中没有可用组织，无法读取 usage");
       return null;
     }
-    if (!org.uuid) {
-      warn("选中的组织缺少 uuid，无法读取 usage");
+    const ordered = [
+      ...valid.filter((o) => (o.capabilities || []).includes("chat")),
+      ...valid.filter((o) => !(o.capabilities || []).includes("chat")),
+    ];
+    const candidates = [];
+    for (let index = 0; index < ordered.length; index++) {
+      let usageResponse;
+      try {
+        usageResponse = await jget(
+          `usage ${index + 1}/${ordered.length}`,
+          `/api/organizations/${ordered[index].uuid}/usage`,
+        );
+      } catch (_) {
+        warn(`第 ${index + 1} 个组织的 usage 不可用，继续检查下一个`);
+        continue;
+      }
+      const parsed = parseUsageDocument(usageResponse.data);
+      const isChat = (ordered[index].capabilities || []).includes("chat");
+      log(
+        `usage ${index + 1}/${ordered.length} 解析（状态码 ${usageResponse.status}，字段 ${parsed.fields.length ? parsed.fields.join(", ") : "无"}；窗口名 ${parsed.groups.length ? parsed.groups.join(", ") : "无"}；5h ${parsed.payload.session ? "有" : "无"}；周 ${parsed.payload.weekly ? "有" : "无"}）`,
+      );
+      candidates.push({ ...parsed, index, isChat });
+      if (parsed.payload.session && parsed.payload.weekly) break;
+    }
+
+    // Never merge two organizations: they can be different accounts. Prefer a chat response first,
+    // complete or partial; only fall back to a non-chat organization when no chat usage is readable.
+    const best =
+      candidates.find((candidate) => candidate.isChat && candidate.payload.session && candidate.payload.weekly) ??
+      candidates.find((candidate) => candidate.isChat && (candidate.payload.session || candidate.payload.weekly)) ??
+      candidates.find((candidate) => candidate.payload.session && candidate.payload.weekly) ??
+      candidates.find((candidate) => candidate.payload.session) ??
+      candidates.find((candidate) => candidate.payload.weekly) ??
+      null;
+    const out = best?.payload ?? {};
+    if (!out.session && !out.weekly) {
+      warn("所有组织都没有解析到 5h 或周配额；不会上报伪数据");
       return null;
     }
-    const usageResponse = await jget("usage", `/api/organizations/${org.uuid}/usage`);
-    const u = usageResponse.data;
-
-    // limits[] 是结构化的：group=session / weekly，各带 percent + resets_at
-    const usage = u && typeof u === "object" && !Array.isArray(u) ? u : {};
-    const fields = Object.keys(usage).sort();
-    const limits = Array.isArray(usage.limits) ? usage.limits : [];
-    const groups = [...new Set(limits.map((limit) => limit?.group).filter(Boolean))].sort();
-    log(
-      `usage 请求成功（状态码 ${usageResponse.status}，顶层字段 ${fields.length ? fields.join(", ") : "无"}；limits ${limits.length} 条；组名 ${groups.length ? groups.join(", ") : "无"}）`,
-    );
-    const pick = (g) =>
-      limits.filter((l) => l.group === g).sort((a, b) => (b.percent || 0) - (a.percent || 0))[0];
-    const s = pick("session");
-    const w = pick("weekly");
-
-    const out = {};
-    if (s) out.session = { percent: Math.round(s.percent || 0), resetsAt: s.resets_at };
-    else if (usage.five_hour && usage.five_hour.utilization != null)
-      out.session = {
-        percent: Math.round(usage.five_hour.utilization),
-        resetsAt: usage.five_hour.resets_at,
-      };
-    if (w) out.weekly = { percent: Math.round(w.percent || 0), resetsAt: w.resets_at };
+    if (!out.session || !out.weekly) {
+      warn("没有任何单一组织同时返回 5h 与周配额；为避免跨账号拼接，本轮只上报同一组织的真实窗口");
+    }
 
     log(
-      `额度解析结果（会话 ${out.session ? "有" : "无"}：percent ${out.session?.percent != null ? "有" : "无"}，reset ${out.session?.resetsAt ? "有" : "无"}；每周 ${out.weekly ? "有" : "无"}：percent ${out.weekly?.percent != null ? "有" : "无"}，reset ${out.weekly?.resetsAt ? "有" : "无"}）`,
+      `额度解析结果（来源组织 ${best.index + 1}/${ordered.length}；5h ${out.session ? "有" : "无"}：percent ${out.session?.percent != null ? "有" : "无"}，reset ${out.session?.resetsAt ? "有" : "无"}；周 ${out.weekly ? "有" : "无"}：percent ${out.weekly?.percent != null ? "有" : "无"}，reset ${out.weekly?.resetsAt ? "有" : "无"}）`,
     );
 
-    return out.session || out.weekly ? out : null;
+    return out;
   }
 
   function pushToLocal(payload) {
@@ -185,6 +265,6 @@
     setTimeout(runAndSchedule, delay);
   }
 
-  log("Claude 额度同步脚本 v1.2 已启动（同步时段 09:00–次日 03:00，每 30 分钟一次）");
+  log("Claude 额度同步脚本 v1.4 已启动（同步时段 09:00–次日 03:00，每 30 分钟一次）");
   runAndSchedule();
 })();

@@ -94,6 +94,250 @@ body {
   cursor: grab;
 }
 
+.board-title {
+  cursor: pointer; /* clicking the title cycles normal -> compact -> full */
+}
+
+.board-head-meta {
+  letter-spacing: 0;
+  font-weight: 500;
+}
+
+/* ===== full view: every computer + unified quota + token usage (mirrors the hardware screen) ===== */
+
+/* device group heading: a faint band, like the screen's grouped rows */
+.full-node-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 8px;
+  margin-bottom: 2px;
+  border-radius: 5px;
+  background: var(--card);
+}
+
+.full-node + .full-node {
+  margin-top: 10px;
+}
+
+.full-node-name {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--fg);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.full-node-offline {
+  flex: 0 0 auto;
+  font-size: 11px;
+  color: var(--dim2);
+}
+
+.full-sec {
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 0.5px solid var(--hair);
+}
+
+.full-sec-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 5px;
+}
+
+.full-sec-title {
+  font-size: 11px;
+  color: var(--dim2);
+}
+
+.full-sec-meta {
+  font-size: 11px;
+  color: var(--dim2);
+  font-variant-numeric: tabular-nums;
+}
+
+.full-sec-meta b {
+  color: var(--fg);
+  font-weight: 600;
+}
+
+.full-sec-sep {
+  padding: 0 5px;
+}
+
+.full-sec-empty {
+  color: var(--dim2);
+  font-size: 11px;
+}
+
+/* quota groups + usage rows share the accent rail with .tool-section */
+.full-quota-group,
+.full-use-row {
+  position: relative;
+  align-items: center;
+  padding: 3px 2px 3px 12px;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.full-quota-group {
+  display: grid;
+  grid-template-columns: 74px minmax(0, 1fr);
+  column-gap: 6px;
+}
+
+.full-use-row {
+  display: grid;
+  grid-template-columns: 74px minmax(0, 1fr) 46px;
+  column-gap: 6px;
+}
+
+.full-quota-metrics {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.full-quota-metric {
+  display: grid;
+  /* label | gauge | pct | reset countdown | tokens burned in window */
+  grid-template-columns: 18px minmax(40px, 1fr) 30px 52px 46px;
+  column-gap: 4px;
+  align-items: center;
+  min-width: 0;
+}
+
+.full-quota-group::before,
+.full-use-row::before {
+  content: "";
+  position: absolute;
+  left: 2px;
+  top: 4px;
+  bottom: 4px;
+  width: 3px;
+  border-radius: 3px;
+  background: var(--accent, #6b6e75);
+}
+
+/* Tool names have a real column; gauges consume only the remaining middle width. */
+.full-quota-name,
+.full-use-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--dim);
+}
+
+.full-quota-win {
+  text-align: center;
+  color: var(--dim2);
+}
+
+.full-gauge {
+  width: auto;
+  min-width: 0;
+  box-sizing: border-box;
+  justify-self: stretch;
+  height: 6px;
+  border-radius: 3px;
+  background: var(--card);
+  border: 0.5px solid var(--card-border);
+  overflow: hidden;
+}
+
+.full-gauge-fill {
+  display: block;
+  height: 100%;
+  border-radius: 3px;
+  background: var(--green);
+}
+
+.full-gauge-fill.warn {
+  background: var(--yellow);
+}
+
+.full-gauge-fill.low {
+  background: var(--red);
+}
+
+/* Exhausted means 0% remaining: an empty track with a red outline, not a filled red bar. */
+.full-gauge.exhausted {
+  background: rgba(255, 80, 90, 0.12);
+  border-color: rgba(255, 80, 90, 0.4);
+}
+
+/* usage bars show share, not health — brand accent, never a status color */
+.full-gauge-fill.accent {
+  background: var(--accent, #6b6e75);
+}
+
+.full-quota-pct {
+  text-align: right;
+  font-weight: 600;
+  color: var(--green);
+}
+
+.full-quota-pct.warn {
+  color: var(--yellow);
+}
+
+.full-quota-pct.low {
+  color: var(--red);
+}
+
+.full-quota-reset {
+  min-width: 0;
+  text-align: right;
+  color: var(--dim2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.full-quota-reset.restored {
+  color: var(--green);
+}
+
+/* tokens burned inside this quota window (NOT the calendar-month ledger below) */
+.full-quota-tokens {
+  min-width: 0;
+  text-align: right;
+  color: var(--fg);
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* no reading yet: the row stays, the value is honestly absent */
+.full-quota-none {
+  grid-column: 1 / 6;
+  justify-self: end;
+  color: var(--dim2);
+}
+
+.full-use-total {
+  text-align: right;
+  color: var(--fg);
+  font-weight: 600;
+}
+
+/* why the other machines are missing (bad relay token / relay down) */
+.full-note {
+  margin-bottom: 8px;
+  padding: 4px 6px;
+  border-radius: 5px;
+  background: var(--card);
+  color: var(--yellow);
+  font-size: 11px;
+}
+
 /* compact small window: only the top bar remains; drop the divider and bottom margin */
 .board-header.compact-bar {
   padding: 2px;
@@ -377,6 +621,13 @@ body {
   text-overflow: ellipsis;
 }
 
+.quota-warning-icon {
+  flex: 0 0 18px;
+  width: 18px;
+  height: 18px;
+  color: var(--yellow);
+}
+
 .status-icon.stale {
   border-color: var(--yellow); /* stale, awaiting recovery: yellow ring + blinking ⇄ */
   color: var(--yellow);
@@ -428,13 +679,28 @@ body {
   border-radius: 14px;
   height: 100%;
   box-sizing: border-box;
-  overflow-y: auto;
-  scrollbar-width: none;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
   color: var(--fg);
   font-size: 12px;
 }
 
+.panel-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: none;
+}
+
+.panel-scroll::-webkit-scrollbar {
+  display: none;
+}
+
 .panel-head {
+  flex: 0 0 auto;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -673,10 +939,13 @@ body {
 }
 
 .panel-foot {
+  flex: 0 0 auto;
   display: flex;
   align-items: center;
   justify-content: space-between;
   padding: 13px 18px;
+  border-top: 0.5px solid var(--hair);
+  background: var(--panel-bg);
 }
 
 .panel-note {

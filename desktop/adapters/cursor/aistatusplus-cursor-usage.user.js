@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         AIStatus+ Cursor 用量同步
 // @namespace    aistatusplus
-// @version      1.1
-// @description  在 cursor.com 用你已登录的会话拉取按次 token 用量，推送给本机 AIStatus+。Cursor v3 起本地不再留真实 token，个人版也没有官方 API，这是拿到真数的唯一途径。cookie 全程不出浏览器。
+// @version      1.6
+// @description  在 cursor.com 用你已登录的会话拉取按次 token 用量，推送给本机 AIStatus+。Cursor v3 起本地不再留真实 token，个人版也没有官方 API，这是拿到真数的唯一途径。cookie 全程不出浏览器。（1.6 起额外上报「本计费周期已用 token」，供各端配额行显示。）
 // @match        https://cursor.com/*
 // @run-at       document-idle
 // @grant        GM_xmlhttpRequest
@@ -27,7 +27,22 @@
   const INTERVAL_MS = 30 * 60 * 1000;
   const ACTIVE_START_HOUR = 9;
   const ACTIVE_END_HOUR = 3;
+  const PAGE_SIZE = 100;
+  const MAX_PAGES = 50;
   const ENDPOINT = "/api/dashboard/get-filtered-usage-events";
+  // 月配额：Cursor 按月计费，额度窗口就是计费周期。这个接口就是网页 Spending 页
+  // 「Included in Pro」那块的数据源：planUsage.totalPercentUsed = 那里的 Total %，
+  // billingCycleEnd = 「Resets on ...」。
+  const QUOTA_ENDPOINT = "/api/dashboard/get-current-period-usage";
+  const LOG_PREFIX = "[AIStatus+]";
+
+  function log(message) {
+    console.log(`${LOG_PREFIX} ${message}`);
+  }
+
+  function warn(message) {
+    console.warn(`${LOG_PREFIX} ${message}`);
+  }
 
   function isActiveTime(now = new Date()) {
     const hour = now.getHours();
@@ -41,56 +56,211 @@
     return next.getTime() - now.getTime();
   }
 
-  // 拉取「本月至今」的全部按次事件（分页）
-  async function fetchMonthEvents() {
+  function toEpochMs(value) {
+    const numeric = Number(value);
+    let ms = Number.isFinite(numeric) && numeric > 0 ? numeric : Date.parse(value);
+    if (Number.isFinite(ms) && ms > 0 && ms < 100_000_000_000) ms *= 1000;
+    return Number.isFinite(ms) && ms > 0 ? ms : 0;
+  }
+
+  // 计费周期起点：接口没给 start 时，用「周期末往前推一个自然月」兜底（Cursor 按月计费，
+  // 周期长度就是一个月）。月末锚点会溢出到短月（如 3/31 → 2/31），检测到就夹到该月最后一天。
+  function cycleStartFromEnd(endMs) {
+    if (!(endMs > 0)) return 0;
+    const d = new Date(endMs);
+    const day = d.getDate();
+    d.setMonth(d.getMonth() - 1);
+    if (d.getDate() !== day) d.setDate(0);
+    return d.getTime();
+  }
+
+  // 拉取最近 ~33 天的全部按次事件（分页）。范围要同时覆盖【自然月台账】(本月 1 号起) 和
+  // 【计费周期】(周期起点可能落在上个月) —— 33 天必然包住任一按月计费的周期，也包住本月。
+  // 服务端仍按自然月过滤出日/月台账；本周期 token 由 sync() 用 ts>=周期起点 单独求和后上报。
+  async function fetchRecentEvents() {
     if (!isActiveTime()) return null;
     const now = new Date();
-    const start = new Date(now.getFullYear(), now.getMonth(), 1).getTime();
+    const start = now.getTime() - 33 * 24 * 60 * 60 * 1000;
     const end = now.getTime();
     const out = [];
     let page = 1;
     let total = Infinity;
+    let seenRows = 0;
     // 上限 50 页兜底，别在异常时无限翻页
-    while (out.length < total && page <= 50) {
+    while (seenRows < total && page <= MAX_PAGES) {
       if (!isActiveTime()) return null;
-      let j;
+      let r;
       try {
-        const r = await fetch(ENDPOINT, {
+        r = await fetch(ENDPOINT, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           credentials: "include",
-          body: JSON.stringify({ startDate: String(start), endDate: String(end), page, pageSize: 100 }),
+          body: JSON.stringify({ startDate: String(start), endDate: String(end), page, pageSize: PAGE_SIZE }),
         });
-        if (!r.ok) return null; // 401 = 未登录/会话失效；直接放弃这轮
-        j = await r.json();
-      } catch (e) {
+      } catch (_) {
+        warn(`Cursor token 第 ${page} 页请求失败（网络或浏览器拦截）`);
         return null;
       }
-      total = j.totalUsageEventsCount || 0;
-      const rows = j.usageEventsDisplay || [];
+      if (!r.ok) {
+        warn(`Cursor token 第 ${page} 页请求失败（HTTP ${r.status}）`);
+        return null;
+      }
+      let j;
+      try {
+        j = await r.json();
+      } catch (_) {
+        warn(`Cursor token 第 ${page} 页响应不是有效 JSON`);
+        return null;
+      }
+      const root = j?.data ?? j;
+      const reportedTotal = Number(
+        root?.totalUsageEventsCount ?? root?.total_usage_events_count,
+      );
+      if (Number.isFinite(reportedTotal) && reportedTotal >= 0) total = reportedTotal;
+      const rows = root?.usageEventsDisplay ?? root?.usage_events_display ?? [];
+      if (!Array.isArray(rows)) {
+        warn(`Cursor token 第 ${page} 页缺少 usageEventsDisplay 数组`);
+        return null;
+      }
       if (rows.length === 0) break;
+      let knownRowShape = false;
       for (const e of rows) {
-        if (!e.isTokenBasedCall || !e.tokenUsage) continue; // 只要计 token 的调用
-        const t = e.tokenUsage;
+        const tokenBased = e?.isTokenBasedCall ?? e?.is_token_based_call;
+        if (typeof tokenBased === "boolean") knownRowShape = true;
+        if (!tokenBased) continue; // 只要计 token 的调用
+        const t = e?.tokenUsage ?? e?.token_usage;
+        const ts = toEpochMs(e?.timestamp ?? e?.createdAt ?? e?.created_at);
+        if (!t || typeof t !== "object" || !ts) {
+          warn("Cursor token 计费事件结构不完整，本轮不覆盖历史 token");
+          return null;
+        }
         out.push({
-          ts: Number(e.timestamp),
-          input: t.inputTokens || 0,
-          output: t.outputTokens || 0,
-          cacheRead: t.cacheReadTokens || 0,
-          cacheWrite: t.cacheWriteTokens || 0,
+          ts,
+          input: Number(t.inputTokens ?? t.input_tokens ?? 0) || 0,
+          output: Number(t.outputTokens ?? t.output_tokens ?? 0) || 0,
+          cacheRead: Number(t.cacheReadTokens ?? t.cache_read_tokens ?? 0) || 0,
+          cacheWrite: Number(t.cacheWriteTokens ?? t.cache_write_tokens ?? 0) || 0,
         });
       }
+      if (!knownRowShape) {
+        warn("Cursor token 事件字段结构已变化，本轮不覆盖历史 token");
+        return null;
+      }
+      seenRows += rows.length;
+      if (!Number.isFinite(total) && rows.length < PAGE_SIZE) total = seenRows;
       page++;
     }
+    if (page > MAX_PAGES && seenRows < total) {
+      warn(`Cursor token 超过 ${MAX_PAGES} 页，拒绝用截断数据覆盖历史总数`);
+      return null;
+    }
+    log(`Cursor token 读取成功（${out.length} 条计费事件）`);
     return out;
   }
 
+  // 拉月配额水位。拿不到就返回 null —— 上报里不带 quota 字段，AIStatus+ 会保留上一次的读数，
+  // 而不是把它清成 0（清成 0 会显示成「月额度还剩 100%」，那是撒谎）。
+  async function fetchQuota() {
+    if (!isActiveTime()) return null;
+    try {
+      // Cursor 页面本身用 POST + 空 JSON 读取当前计费周期；GET 会静默拿不到额度。
+      const r = await fetch(QUOTA_ENDPOINT, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "include",
+        body: "{}",
+      });
+      if (!r.ok) {
+        warn(`Cursor 月配额请求失败（HTTP ${r.status}）`);
+        return null; // 401 = 未登录/会话失效
+      }
+      let j;
+      try {
+        j = await r.json();
+      } catch (_) {
+        warn("Cursor 月配额响应不是有效 JSON");
+        return null;
+      }
+      const root = j?.data ?? j;
+      // 当前页面的 Total 与响应根级 used/limit 一致。只允许根级比例，避免把
+      // First-party / API 等嵌套子项误当成 Total；旧响应再回退到明确命名的总百分比。
+      const rootUsed = Number(root?.used ?? root?.totalUsed ?? root?.total_used);
+      const rootLimit = Number(root?.limit ?? root?.totalLimit ?? root?.total_limit);
+      const rootPercent =
+        Number.isFinite(rootUsed) && Number.isFinite(rootLimit) && rootLimit > 0
+          ? (rootUsed / rootLimit) * 100
+          : NaN;
+      const explicitPercent = Number(
+        root?.totalPercentUsed ??
+          root?.total_percent_used ??
+          root?.planUsage?.totalPercentUsed ??
+          root?.plan_usage?.total_percent_used ??
+          root?.account?.planUsage?.totalPercentUsed ??
+          root?.account?.plan_usage?.total_percent_used,
+      );
+      const pct = Number.isFinite(rootPercent) ? rootPercent : explicitPercent;
+      if (!Number.isFinite(pct) || pct < 0 || pct > 100) {
+        const fields = root && typeof root === "object" ? Object.keys(root).sort().join(", ") : "无";
+        warn(`Cursor 月配额缺少根级 used/limit 或明确的 totalPercentUsed（顶层字段：${fields || "无"}）；拒绝用子额度冒充 Total`);
+        return null;
+      }
+      const rawEnd =
+        root?.billingCycleEnd ??
+        root?.billing_cycle_end ??
+        root?.currentPeriodEnd ??
+        root?.periodEnd ??
+        root?.resetAt ??
+        root?.reset_at ??
+        root?.billingCycle?.end ??
+        root?.currentPeriod?.end ??
+        root?.planUsage?.billingCycleEnd ??
+        root?.plan_usage?.billing_cycle_end ??
+        root?.account?.planUsage?.billingCycleEnd ??
+        root?.account?.plan_usage?.billing_cycle_end ??
+        null;
+      const endMs = toEpochMs(rawEnd);
+      // 计费周期起点：接口若直接给了就用（最准），否则由周期末往前推一个月兜底（见 cycleStartFromEnd）。
+      const rawStart =
+        root?.billingCycleStart ??
+        root?.billing_cycle_start ??
+        root?.currentPeriodStart ??
+        root?.periodStart ??
+        root?.startAt ??
+        root?.start_at ??
+        root?.billingCycle?.start ??
+        root?.currentPeriod?.start ??
+        root?.planUsage?.billingCycleStart ??
+        root?.plan_usage?.billing_cycle_start ??
+        root?.account?.planUsage?.billingCycleStart ??
+        root?.account?.plan_usage?.billing_cycle_start ??
+        null;
+      const startMs = toEpochMs(rawStart) || cycleStartFromEnd(endMs);
+      log(`Cursor 月配额读取成功（已用 ${pct.toFixed(1)}%，重置时间${endMs ? "有" : "无"}）`);
+      return { percent: pct, resetsAtMs: endMs, cycleStartMs: startMs };
+    } catch (e) {
+      warn(`Cursor 月配额读取失败（${e instanceof Error ? e.message : "未知错误"}）`);
+      return null;
+    }
+  }
+
   // 推给本机 AIStatus+（逐个端口试，命中即停）
-  function pushToLocal(events) {
-    const body = JSON.stringify({ events });
+  function pushToLocal(events, quota) {
+    // events 缺席 = 事件接口本轮失败，后端必须保留旧 token；events:[] = 成功确认本期为空，
+    // 后端才可以清零。不能把 null 压成 []，否则 quota 成功时会误清历史真实用量。
+    const payload = {};
+    if (Array.isArray(events)) payload.events = events;
+    if (quota) payload.quota = quota;
+    const body = JSON.stringify(payload);
     let i = 0;
     const tryNext = () => {
-      if (!isActiveTime() || i >= PORTS.length) return;
+      if (!isActiveTime()) {
+        warn("Cursor 本地上报因进入睡眠时段而停止");
+        return;
+      }
+      if (i >= PORTS.length) {
+        warn(`Cursor 本地上报全部失败（已尝试 ${PORTS.length} 个候选端口）`);
+        return;
+      }
       const port = PORTS[i++];
       GM_xmlhttpRequest({
         method: "POST",
@@ -100,13 +270,22 @@
         timeout: 4000,
         onload: (res) => {
           if (res.status === 200) {
-            console.log(`[AIStatus+] Cursor 用量已同步（${events.length} 条 → 端口 ${port}）`);
+            const q = quota ? `，月配额已用 ${Math.round(quota.percent)}%` : "";
+            const eventState = Array.isArray(events) ? `${events.length} 条` : "token 保留";
+            log(`Cursor 用量已同步（${eventState}${q} → 端口 ${port}）`);
           } else {
+            warn(`Cursor 本地端口 ${port} HTTP 失败（状态码 ${res.status}）`);
             tryNext();
           }
         },
-        onerror: tryNext,
-        ontimeout: tryNext,
+        onerror: () => {
+          warn(`Cursor 本地端口 ${port} 请求失败（网络错误）`);
+          tryNext();
+        },
+        ontimeout: () => {
+          warn(`Cursor 本地端口 ${port} 请求超时`);
+          tryNext();
+        },
       });
     };
     tryNext();
@@ -114,8 +293,31 @@
 
   async function sync() {
     if (!isActiveTime()) return;
-    const events = await fetchMonthEvents();
-    if (events && events.length && isActiveTime()) pushToLocal(events);
+    const [events, quota] = await Promise.all([fetchRecentEvents(), fetchQuota()]);
+    if (!isActiveTime()) return;
+    const hasEventsReading = Array.isArray(events);
+    // 配额自己也值得推一次：这个月还没用过 Cursor 时事件是空的，但「月配额还剩多少」照样要显示。
+    if (!hasEventsReading && !quota) {
+      warn("Cursor token 与月配额均读取失败，本轮未上报；历史数据保持不变");
+      return;
+    }
+    if (!hasEventsReading) warn("Cursor token 读取失败，本轮只更新月配额；历史 token 保持不变");
+    if (!quota) warn("Cursor 月配额读取失败，本轮只更新 token；历史月配额保持不变");
+    // 本计费周期已用 token = 周期起点及之后所有事件的 token 之和。只有【拿到了真实事件数组】
+    // (不是 null 的失败) 且知道周期起点时才算并上报；否则不带 cycleTokens，服务端保留上次的数、
+    // 老脚本不带这字段则各端显示「—」。events:[] 是「本周期确实没用量」，算出 0 是对的。
+    if (quota) {
+      if (hasEventsReading && quota.cycleStartMs > 0) {
+        let sum = 0;
+        for (const e of events) {
+          if (e.ts >= quota.cycleStartMs) sum += (e.input || 0) + (e.output || 0) + (e.cacheRead || 0) + (e.cacheWrite || 0);
+        }
+        quota.cycleTokens = sum;
+      }
+      // cycleStartMs 只在本地算 cycleTokens 用，服务端只认 resetsAtMs + cycleTokens，别外发。
+      delete quota.cycleStartMs;
+    }
+    pushToLocal(events, quota);
   }
 
   async function runAndSchedule() {
@@ -125,5 +327,6 @@
     setTimeout(runAndSchedule, delay);
   }
 
+  log("Cursor 用量同步脚本 v1.6 已启动（同步时段 09:00–次日 03:00，每 30 分钟一次）");
   runAndSchedule();
 })();

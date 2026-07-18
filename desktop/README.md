@@ -21,10 +21,15 @@ Down the road I also want it to **track token usage** — partly to know where m
 - **Network hint** — a tool's flaky/offline network is flagged separately.
 - **Tokens + timer** — each task shows tokens used and elapsed time; long text auto-scrolls.
 - **Latest Codex support** — reads current Codex rollout JSONL logs, accepts both `session_id` and `id`, and recognizes newer activity events such as `agent_message`, `mcp_tool_call_end`, and `web_search_end`.
-- **Compact mode** — collapse to one row per tool (name + status ring); double-click the widget to toggle.
+- **Three views** — click the **AIStatus+** title (or double-click the widget) to cycle:
+  - **Normal** — this machine's tools and tasks.
+  - **Compact** — one row per tool (name + status ring).
+  - **Full** — every computer's AI activity, one unified quota block, and token usage — the same board as the 4" hardware screen. The app uses the built-in relay address and one token for both reporting and reading; with no token, the full view shows this machine only.
 - **Menu-bar panel** — click the menu-bar icon for status + settings (dark/light theme, language, opacity, launch at login, menu-bar progress rings, …).
 - **Drag anywhere** — grab any spot to reposition; never blocks the center of the screen.
 - **Bilingual UI** — English / Chinese.
+
+When upgrading the relay integration, deploy `relay/php/index.php` first, then install the new desktop build. Older relays do not accept one token for both directions.
 
 ## Screenshots
 

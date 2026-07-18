@@ -4,6 +4,7 @@ import {
   formatTokens,
   pruneDoneTasks,
   formatQuotaRow,
+  formatQuotaShort,
   quotaWarnings,
   toolBadge,
   DONE_TTL_MS,
@@ -99,6 +100,8 @@ describe("quotaWarnings", () => {
     expect(w).toHaveLength(1);
     expect(w[0].text).toContain("10%");
     expect(w[0].text).toContain("Weekly");
+    expect(w[0].text).toContain("1h00m");
+    expect(w[0].text).toMatch(/\d{1,2}\/\d{1,2}/);
   });
 
   it("reports both windows when both are low, 5h first", () => {
@@ -130,20 +133,35 @@ describe("formatQuotaRow", () => {
 
   it("counts down to an upcoming reset", () => {
     const s = formatQuotaRow("session|2:50pm", afternoon);
+    expect(s).toContain("7/8");
     expect(s).toContain("50m");
-    expect(s).toContain("14:50");
+    expect(s).not.toContain("14:50");
   });
 
   it("freezes at 0m once the stated reset passed (no rollover into tomorrow)", () => {
     const past = new Date(2026, 6, 8, 15, 0, 0, 0).getTime(); // 15:00 — 14:50 already passed
     const s = formatQuotaRow("session|2:50pm", past);
-    expect(s).toContain(" 0m");
+    expect(s).toContain("restored");
     expect(s).not.toContain("23h");
   });
 
   it("still counts down across midnight", () => {
     const night = new Date(2026, 6, 8, 23, 0, 0, 0).getTime();
     const s = formatQuotaRow("session|1:30am", night);
+    expect(s).toContain("7/9");
     expect(s).toContain("2h30m");
+  });
+
+  it("does not show weekday text when an old hint has no anchor", () => {
+    const s = formatQuotaRow("weekly|Monday 9am", afternoon);
+    expect(s).not.toContain("Monday");
+    expect(s).not.toContain("9am");
+  });
+
+  it("keeps month/day and countdown together in compact mode", () => {
+    const s = formatQuotaShort("session|2:50pm", afternoon);
+    expect(s).toContain("7/8");
+    expect(s).toContain("50m");
+    expect(s).not.toContain("14:50");
   });
 });

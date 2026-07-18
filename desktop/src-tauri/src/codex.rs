@@ -122,8 +122,23 @@ fn parse_session_meta(first_line: &str) -> Option<(String, String)> {
     Some((sid, workspace_from_cwd(&cwd)))
 }
 
+/// How many day directories back to scan. See `recent_day_dirs` for why this isn't 2.
+const SCAN_DAY_DIRS: usize = 30;
+
+/// Session directories worth scanning, newest first (`sessions/YYYY/MM/DD`).
+///
+/// A rollout file stays in the directory of the day the session **started**, and Codex keeps
+/// appending to it for as long as that session lives. So "today's activity" is NOT necessarily
+/// in today's directory: a session opened three days ago and still running right now is writing
+/// into a three-day-old folder.
+///
+/// This used to take only the two newest day dirs, which silently lost every session older than
+/// that — the tool row, its quota and its tokens all vanished while Codex was visibly running.
+/// Worse, the dirs are sparse (a user who skips days leaves gaps), so "2 newest dirs" could be
+/// two weeks of calendar. Scanning is cheap (a real machine: 66 files across 14 dirs, ~0.1s for
+/// a full mtime pass), so reach back far enough that a long-lived session stays visible; the
+/// callers still filter by file mtime, so extra dirs cost a stat, not a misread.
 fn recent_day_dirs(base: &PathBuf) -> Vec<PathBuf> {
-    // sessions/YYYY/MM/DD -- take the two lexicographically-largest recent day dirs (today + yesterday across midnight)
     fn largest_children(dir: &PathBuf, n: usize) -> Vec<PathBuf> {
         let mut kids: Vec<PathBuf> = fs::read_dir(dir)
             .into_iter()
@@ -136,9 +151,10 @@ fn recent_day_dirs(base: &PathBuf) -> Vec<PathBuf> {
         kids.into_iter().rev().take(n).collect()
     }
     let mut out = Vec::new();
-    for year in largest_children(base, 1) {
-        for month in largest_children(&year, 1) {
-            for day in largest_children(&month, 2) {
+    // Months are walked too: a session can outlive a month boundary the same way it outlives a day.
+    for year in largest_children(base, 2) {
+        for month in largest_children(&year, 2) {
+            for day in largest_children(&month, SCAN_DAY_DIRS) {
                 out.push(day);
             }
         }
@@ -256,6 +272,24 @@ fn event(
     }
 }
 
+fn token_event(
+    task_id: &str,
+    workspace: &str,
+    transcript: &str,
+    total: u64,
+) -> IncomingEvent {
+    let mut ev = event(
+        "codex",
+        "task_update",
+        task_id,
+        workspace,
+        "",
+        Some(transcript),
+    );
+    ev.tokens = Some(total);
+    ev
+}
+
 /// Scan active rollouts once, returning task_id -> (workspace, status, rollout_path).
 /// status = "running" or "error" (turn_aborted); finished turns are not returned.
 /// rollout_path feeds the store's liveness heartbeat so a long, quiet turn stays "running".
@@ -307,7 +341,8 @@ fn parse_rate_limits(tail: &[String]) -> Option<QuotaUsage> {
             .or_else(|| v.get("rate_limits"))?;
         // 按 window_minutes 归类，不按 primary/secondary 的位置 —— Codex 现在的 primary 常常已经是
         // 周窗口（window_minutes=10080），位置映射会把「周」错标成「会话」。≤6h 归会话，其余归周。
-        let mut q = QuotaUsage { h5_used: 0.0, h5_reset: 0, week_used: 0.0, week_reset: 0 };
+        // Codex has no monthly window (that's Cursor's); zeros = "no such number" to readers.
+        let mut q = QuotaUsage::default();
         for k in ["primary", "secondary"] {
             let Some(w) = rl.get(k) else { continue };
             if w.is_null() {
@@ -475,6 +510,13 @@ pub fn start(store: Arc<Mutex<Store>>) {
                     let mut s = store.lock().unwrap();
                     for (session, total, model) in totals {
                         s.record_tokens_model("codex", &session, total, model.as_deref());
+                        if let Some((task_id, (workspace, _, transcript))) =
+                            active
+                                .iter()
+                                .find(|(_, (_, _, path))| path.as_str() == session.as_str())
+                        {
+                            s.apply(token_event(task_id, workspace, transcript, total));
+                        }
                     }
                 }
             }
@@ -497,6 +539,55 @@ fn dirs_codex_sessions() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 复现真实机器上的目录形状：日期目录稀疏（02 04 06 08 09 12 14 15 16），
+    /// 而【还在写】的会话在 07/14 —— 它是第 3 新的目录，不是最新的两个之一。
+    /// 旧代码只取名字最大的两个目录（16、15），于是正在跑的 Codex 完全隐身：
+    /// 任务行、配额、token 三样一起没。
+    #[test]
+    fn scan_finds_a_live_session_in_an_older_day_dir() {
+        let base = std::env::temp_dir().join(format!("aistatus-codex-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        for day in ["02", "04", "06", "08", "09", "12", "14", "15", "16"] {
+            fs::create_dir_all(base.join("2026").join("07").join(day)).unwrap();
+        }
+        // 老会话开在 07/14，此刻仍在追加（tail 里带着周配额）
+        let live = base
+            .join("2026")
+            .join("07")
+            .join("14")
+            .join("rollout-2026-07-14T02-11-57-live.jsonl");
+        fs::write(&live, format!("{REAL_TOKEN_COUNT}
+")).unwrap();
+
+        let dirs = recent_day_dirs(&base);
+        assert!(
+            dirs.iter().any(|d| d.ends_with("14")),
+            "07/14 不在扫描范围里，正在跑的会话会隐身：{dirs:?}"
+        );
+        // 扫得到 = 配额读得出来（这台机器上就是「周 69%」那条）
+        let usage = latest_rate_limits(&base).expect("活会话的 rate_limits 没读出来");
+        assert_eq!(usage.week_used, 78.0);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// 会话也能跨月活着：月初那天，上个月的目录不能整个消失。
+    #[test]
+    fn scan_reaches_into_the_previous_month() {
+        let base = std::env::temp_dir().join(format!("aistatus-codex-mo-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("2026").join("08").join("01")).unwrap();
+        let june = base.join("2026").join("07").join("30");
+        fs::create_dir_all(&june).unwrap();
+        fs::write(june.join("rollout-live.jsonl"), format!("{REAL_TOKEN_COUNT}
+")).unwrap();
+        let dirs = recent_day_dirs(&base);
+        assert!(
+            dirs.iter().any(|d| d.ends_with("30")),
+            "跨月的活会话被漏了：{dirs:?}"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn turn_status_running() {
@@ -653,6 +744,15 @@ mod tests {
             r#"{"payload":{"type":"turn_complete"}}"#.to_string(),
         ];
         assert_eq!(parse_total_tokens(&lines), None);
+    }
+
+    #[test]
+    fn token_event_updates_the_matching_codex_task() {
+        let ev = token_event("codex-sess-1", "aistatusplus", "rollout.jsonl", 371_000);
+        assert_eq!(ev.event_type, "task_update");
+        assert_eq!(ev.task_id.as_deref(), Some("codex-sess-1"));
+        assert_eq!(ev.tokens, Some(371_000));
+        assert_eq!(ev.transcript_path.as_deref(), Some("rollout.jsonl"));
     }
 
     /// 真实数据里 primary 的 window_minutes=10080（周），secondary=null。按窗口归类应落到「周」，

@@ -1,19 +1,15 @@
 import { useEffect, useState } from "react";
-import type { MouseEvent as ReactMouseEvent } from "react";
+import type { CSSProperties, MouseEvent as ReactMouseEvent } from "react";
 import { LogicalSize } from "@tauri-apps/api/dpi";
 import { ToolSection } from "./components/ToolSection";
-import { IN_TAURI, useConfig } from "./core/config";
+import { IN_TAURI, useConfig, VIEW_MODES } from "./core/config";
+import { KNOWN_TOOLS } from "./core/tools";
 import { t } from "./core/i18n";
 import { useAgentState } from "./core/useAgentState";
 
-const TOOLS: { id: string; name: string }[] = [
-  { id: "claude_code", name: "Claude Code" },
-  { id: "codex", name: "Codex" },
-  { id: "cursor", name: "Cursor" },
-];
 const IS_WINDOWS = navigator.userAgent.includes("Windows");
 const WINDOW_DIAGNOSTICS = import.meta.env.VITE_WINDOW_DIAGNOSTICS === "1";
-const WINDOWS_PANEL_WIDTH = 300;
+const WINDOWS_PANEL_WIDTH = 280;
 const WINDOWS_PANEL_HEIGHT = 480;
 
 function Toggle({ on, onClick }: { on: boolean; onClick: () => void }) {
@@ -67,6 +63,8 @@ export default function Panel() {
   const connected = tools.filter(
     (t) => t.status === "connected" && (cfg.tools_enabled[t.tool_id] ?? true),
   );
+  const opacityPercent = Math.round(cfg.opacity * 100);
+  const opacityProgress = Math.max(0, Math.min(100, ((opacityPercent - 60) / 40) * 100));
   // read the real version (from tauri.conf.json) instead of hardcoding, so it never drifts
   const [version, setVersion] = useState("");
   useEffect(() => {
@@ -167,7 +165,8 @@ export default function Panel() {
         </span>
       </header>
 
-      <section className="panel-sec">
+      <main className="panel-scroll">
+      <section className="panel-sec panel-status-sec">
         <div className="panel-label">{t("sec_status")}</div>
         {connected.length === 0 ? (
           <div className="panel-onboard">
@@ -186,27 +185,39 @@ export default function Panel() {
         )}
       </section>
 
-      <section className="panel-sec">
+      <section className="panel-sec panel-floating-sec">
         <div className="panel-label">{t("sec_floating")}</div>
         <div className="row">
           <span>{t("show_floating")}</span>
           <Toggle on={cfg.floating_visible} onClick={() => update({ floating_visible: !cfg.floating_visible })} />
         </div>
-        <div className="row">
-          <span>{t("compact_floating")}</span>
-          <Toggle on={cfg.compact} onClick={() => update({ compact: !cfg.compact })} />
+        <div className="row panel-mode-row">
+          <span>{t("view_mode")}</span>
+          <span className="seg">
+            {VIEW_MODES.map((m) => (
+              <button
+                key={m}
+                className={cfg.view_mode === m ? "on" : ""}
+                onClick={() => update({ view_mode: m })}
+              >
+                {t(`mode_${m}`)}
+              </button>
+            ))}
+          </span>
         </div>
-        <div className="row">
+        <div className="panel-onboard-hint panel-mode-hint">{t("mode_hint")}</div>
+        <div className="row panel-opacity-row">
           <span>{t("opacity")}</span>
           <input
             type="range"
             min={60}
             max={100}
             step={1}
-            value={Math.round(cfg.opacity * 100)}
+            value={opacityPercent}
             onChange={(e) => update({ opacity: Number(e.target.value) / 100 })}
+            style={{ "--range-fill": `${opacityProgress}%` } as CSSProperties}
           />
-          <span className="row-val">{Math.round(cfg.opacity * 100)}%</span>
+          <span className="row-val">{opacityPercent}%</span>
         </div>
         <div className="row">
           <span>{t("always_on_top")}</span>
@@ -235,7 +246,7 @@ export default function Panel() {
       <section className="panel-sec">
         <div className="panel-label">{t("sec_tools")}</div>
         <div className="chips">
-          {TOOLS.map((tool) => {
+          {KNOWN_TOOLS.map((tool) => {
             const on = cfg.tools_enabled[tool.id] ?? true;
             return (
               <button
@@ -311,16 +322,6 @@ export default function Panel() {
           />
         </div>
         <div className="row">
-          <span>{t("relay_url")}</span>
-          <input
-            className="panel-input"
-            type="text"
-            placeholder="https://aistatusplus.whereismytoken.com"
-            value={cfg.relay_url}
-            onChange={(e) => update({ relay_url: e.target.value })}
-          />
-        </div>
-        <div className="row">
           <span>{t("relay_token")}</span>
           <input
             className="panel-input"
@@ -331,6 +332,7 @@ export default function Panel() {
         </div>
         <div className="panel-onboard-hint">{t("relay_hint")}</div>
       </section>
+      </main>
 
       <footer className="panel-foot">
         <span className="panel-note">{t("local_note")}</span>

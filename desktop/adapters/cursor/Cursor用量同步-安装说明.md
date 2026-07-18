@@ -19,6 +19,10 @@ Cursor 个人版的 token 用量只在 cursor.com 网页上有（v3 起本地读
 
 装完就行。
 
+如果这台 Windows 上有两个 Chrome（两个快捷方式、用户数据目录或独立 Profile），扩展和脚本
+**不会自动共享**。Cursor 登录在哪一个 Chrome，就在那个 Chrome 里安装；若两个都需要抓取，
+两个 Chrome 都要分别安装 Tampermonkey、打开“允许用户脚本”，并分别保存此脚本。
+
 ## 怎么用
 
 什么都不用做。只要浏览器里**开着一个 cursor.com 的标签页**（登录状态），
@@ -30,8 +34,15 @@ Cursor 个人版的 token 用量只在 cursor.com 网页上有（v3 起本地读
 ## 怎么确认生效
 
 - 在 cursor.com 页面按 **F12 → Console**，能看到类似
-  `[AIStatus+] Cursor 用量已同步（60 条 → 端口 7811）` 的日志。
+  `[AIStatus+] Cursor 月配额读取成功（已用 43.5%，重置时间有）` 和
+  `[AIStatus+] Cursor 用量已同步（60 条，月配额已用 44% → 端口 7811）` 的日志。
 - 稍等一两分钟，AIStatus+ 屏幕/看板上 Cursor 那行会从 `-` 变成真实数字。
+
+脚本 1.5 会用 Cursor 当前网页相同的 `POST {}` 请求读取月配额，优先采用响应根级
+`used/limit`（与网页 Total 一致），旧响应回退到明确命名的 `totalPercentUsed`；不会把
+First-party / API 等嵌套子项冒充页面 Total。脚本会分别报告 token 接口、
+月配额接口和本地端口的结果：其中一段失败时只更新成功的
+部分并保留旧数据；两段都失败时不会上报 0 或空数组冒充真实读数。
 
 ## 说明与边界
 
