@@ -361,8 +361,8 @@ describe("full quota layout", () => {
     expect(firmware).toContain('addQuota("cursor","Cursor",C_ACC_CUR);');
     expect(firmware).toContain('JsonObject residentQuota=n["quota_usage"].as<JsonObject>();');
     expect(firmware).toContain("const unsigned long AUTO_PAGE_MS=3000");
-    expect(firmware).toContain("TOKEN_SWITCH_MS=3000");
-    expect(firmware).toContain("g_showMonthTokens=!g_showMonthTokens; drawTokens();");
+    expect(firmware).not.toContain("TOKEN_SWITCH_MS");
+    expect(firmware).toContain('if(k4L==HIGH&&k4==LOW){lastKey=now; g_showMonthTokens=!g_showMonthTokens; if(lastScreen=="VIEW")drawTokens();}');
     expect(firmware).toContain("long long value = g_showMonthTokens ? u.m : u.d;");
     expect(firmware).toContain("const int FETCH_FAIL_GRACE=3");
     expect(firmware).toContain("if(!g_hasSnapshot)");
@@ -383,7 +383,10 @@ describe("full quota layout", () => {
     expect(firmware).toContain('if(rem<0) return String(moment);');
     expect(firmware).toContain('cd.replace(" · ","·");');
     expect(firmware).toContain('if(vs=="running")return 3;');
-    expect(firmware).toContain("drawQuotaGauge(const QuotaTool& q,const char* label,double used,long reset,long long tok,int y,bool showName)");
+    expect(firmware).toContain("const int QUOTA_TITLE_H=22, QUOTA_ROW_H=18, QUOTA_GROUP_GAP=4;");
+    expect(firmware).toContain("void drawQuotaName(const QuotaTool& q,int y)");
+    expect(firmware).toContain("drawQuotaGauge(const QuotaTool& q,const char* label,double used,long reset,long long tok,int y)");
+    expect(firmware).toContain("lcd.setTextColor(C_DIM2,C_BG); lcd.setCursor(18,y+1); lcd.print(label);");
     expect(firmware).toContain('String r=fmtElapsed(tk.sec); String tt=fmtTokens(tk.tok); if(tt.length())r+=" · "+tt;');
   });
 });

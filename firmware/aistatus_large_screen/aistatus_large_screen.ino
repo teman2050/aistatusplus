@@ -12,8 +12,8 @@
 // 配额：显示到恢复时刻的倒计时（如「剩 2h29m · 15:10」），倒计时归零即转绿显示「配额已恢复」，
 //       并继续 3s 轮询等中转把 paused 放掉。倒计时靠 NTP 对时（TZ_INFO），未对上时只显示恢复时刻。
 //
-// K4 切 折叠/完整；任务超过一页时每 3s 自动翻页；Token 明细每 3s 自动切换今日/本月。
-// K1/K2 手动翻任务页、闲置 6s 恢复自动、K3 回顶。纯展示。
+// K4 切换 Token 今日/本月明细；任务超过一页时每 3s 自动翻页。
+// K1/K2 手动翻任务页、闲置 6s 恢复自动，K3 回顶。纯展示。
 // 硬件：ESP32-S3 + ST7796 320x480（4.0 寸 SPI 模块 40002），rotation=0，efontCN_16 中文。
 // 依赖：LovyanGFX、ArduinoJson(>=7)。首次复制 user_config.example.h -> user_config.h 填 WiFi/令牌。
 
@@ -357,8 +357,8 @@ void buildItems(){
 const int HEAD_H=34, LINE_H=22, GAP_H=12;
 const int BODY_TOP=HEAD_H;
 const int TOK_ROW_H=20, TOK_MAX_ROWS=3;
-const int QUOTA_TITLE_H=22, QUOTA_ROW_H=16;
-const unsigned long AUTO_PAGE_MS=3000, TOKEN_SWITCH_MS=3000, MANUAL_HOLD_MS=6000;
+const int QUOTA_TITLE_H=22, QUOTA_ROW_H=18, QUOTA_GROUP_GAP=4;
+const unsigned long AUTO_PAGE_MS=3000, MANUAL_HOLD_MS=6000;
 const unsigned long RUN_BLINK_MS=1000, WIFI_RETRY_MS=5000;
 const int FETCH_FAIL_GRACE=3;  // 约 9 秒：短暂网络抖动只保留旧画面，不误报整屏断线
 
@@ -371,17 +371,27 @@ int tokTop(){ return SCREEN_H - tokH(); }
 bool quotaHasSes(const QuotaTool& q){ return q.id=="claude_code" || quotaWindowVisible(q.sesUsed,q.sesReset); }
 bool quotaHasWeek(const QuotaTool& q){ return q.id=="claude_code" || q.id=="codex" || quotaWindowVisible(q.wkUsed,q.wkReset); }
 bool quotaHasMonth(const QuotaTool& q){ return q.id=="cursor" || quotaWindowVisible(q.monUsed,q.monReset); }
+int quotaMetricRows(const QuotaTool& q){
+  bool hs=quotaHasSes(q), hw=quotaHasWeek(q), hm=quotaHasMonth(q);
+  int n=(hs?1:0)+(hw?1:0)+(hm?1:0);
+  if(q.blocked.length() && !(q.blockedWeekly?hw:hs))n++;
+  return n;
+}
 int quotaRows(){
   int n=0;
   for(int i=0;i<g_quotaCount;i++){
-    QuotaTool&q=g_quota[i]; bool hs=quotaHasSes(q), hw=quotaHasWeek(q), hm=quotaHasMonth(q);
-    if(hs)n++; if(hw)n++; if(hm)n++;
-    if(q.blocked.length() && !(q.blockedWeekly?hw:hs))n++;
+    int metrics=quotaMetricRows(g_quota[i]);
+    if(metrics>0)n+=1+metrics;  // 工具名独占一行，窗口指标从同一列开始
   }
   return n;
 }
+int quotaGroups(){
+  int n=0; for(int i=0;i<g_quotaCount;i++) if(quotaMetricRows(g_quota[i])>0)n++;
+  return n;
+}
 int quotaH(){
-  int h=QUOTA_TITLE_H+quotaRows()*QUOTA_ROW_H, maxH=tokTop()-BODY_TOP;
+  int gaps=max(0,quotaGroups()-1)*QUOTA_GROUP_GAP;
+  int h=QUOTA_TITLE_H+quotaRows()*QUOTA_ROW_H+gaps, maxH=tokTop()-BODY_TOP;
   return h<maxH?h:maxH;  // 极端数据量下守住中/下区边界；正常 Claude+Codex 可完整显示
 }
 int quotaTop(){ return tokTop() - quotaH(); }
@@ -392,7 +402,7 @@ int g_scroll=0;
 String lastBodySig="", lastQuotaSig="", lastTokenSig="", lastScreen="", g_syncState="";
 int lastQuotaRows=-1, lastTokenRows=-1, lastNodeCount=-1, g_fetchFailures=0;
 bool g_hasSnapshot=false;
-unsigned long lastPageSwitch=0, lastManualPage=0, lastTokenSwitch=0, lastWifiRetry=0;
+unsigned long lastPageSwitch=0, lastManualPage=0, lastWifiRetry=0;
 SemaphoreHandle_t g_fetchMutex=nullptr;
 String g_pendingPayload="";
 int g_pendingHttpCode=0;
@@ -476,18 +486,22 @@ void redrawRunningMarkers(){
   }
 }
 
-// 一条配额窗口行，对齐桌面端完整视图：名字 · 窗口标签(5h/周/月) · 剩余量条 · 剩余% · 倒计时 · 本期 token。
+// 与桌面端完整视图一样：工具名独占一行，下面每个窗口统一为 标签 · 剩余量条 · 剩余% · 倒计时 · 本期 token。
 // 最右的 token 是【本配额窗口期内】烧掉的量，与下半屏「本月」自然月台账口径不同。
-void drawQuotaGauge(const QuotaTool& q,const char* label,double used,long reset,long long tok,int y,bool showName){
+void drawQuotaName(const QuotaTool& q,int y){
+  lcd.fillRect(3,y,3,QUOTA_ROW_H,q.accent);
+  lcd.setTextColor(C_DIM,C_BG); lcd.setCursor(10,y+1); lcd.print(clipW(q.name,SCREEN_W-20));
+}
+
+void drawQuotaGauge(const QuotaTool& q,const char* label,double used,long reset,long long tok,int y){
   int remain=quotaRemaining(used); uint16_t col=quotaColor(remain);
   lcd.fillRect(3,y,3,QUOTA_ROW_H,q.accent);
-  if(showName){ lcd.setTextColor(C_DIM,C_BG); lcd.setCursor(10,y+1); lcd.print(clipW(q.name,60)); }
-  lcd.setTextColor(C_DIM2,C_BG); lcd.setCursor(74,y+1); lcd.print(label);
-  const int bx=92,bw=34,by=y+5;
+  lcd.setTextColor(C_DIM2,C_BG); lcd.setCursor(18,y+1); lcd.print(label);
+  const int bx=42,bw=46,by=y+6;
   lcd.drawRect(bx,by,bw,6,C_HAIR);
   int w=(bw-2)*remain/100; if(remain>0&&w<1)w=1; if(w>bw-2)w=bw-2;
   if(w>0) lcd.fillRect(bx+1,by+1,w,4,col);
-  String pct=String(remain)+"%"; const int px=130;
+  String pct=String(remain)+"%"; const int px=94;
   lcd.setTextColor(col,C_BG); lcd.setCursor(px,y+1); lcd.print(pct);
   int pctEnd=px+textW(pct);
   // 右侧优先完整显示「倒计时 · 到期时刻」。窗口 token 只有空间足够时才跟在最右，不能挤掉时间。
@@ -506,18 +520,18 @@ void drawQuotaGauge(const QuotaTool& q,const char* label,double used,long reset,
   }
 }
 
-void drawQuotaEmpty(const QuotaTool& q,const char* label,int y,bool showName){
+void drawQuotaEmpty(const QuotaTool& q,const char* label,int y){
   lcd.fillRect(3,y,3,QUOTA_ROW_H,q.accent);
-  if(showName){ lcd.setTextColor(C_DIM,C_BG); lcd.setCursor(10,y+1); lcd.print(clipW(q.name,90)); }
-  lcd.setTextColor(C_DIM2,C_BG); lcd.setCursor(102,y+1); lcd.print(label);
+  lcd.setTextColor(C_DIM2,C_BG); lcd.setCursor(18,y+1); lcd.print(label);
   String msg="暂无数据"; lcd.setCursor(SCREEN_W-6-textW(msg),y+1); lcd.print(msg);
 }
 
-void drawQuotaBlocked(const QuotaTool& q,int y,bool showName){
-  const int msgLeft=116;
+void drawQuotaBlocked(const QuotaTool& q,const char* label,int y){
+  const int msgLeft=64;
   uint16_t col; uint8_t dot; String msg=clipW(blockedQuotaText(q,col,dot),SCREEN_W-6-msgLeft);
-  lcd.fillRect(3,y,3,QUOTA_ROW_H,q.accent); marker(14,y+8,col,dot);
-  if(showName){ lcd.setTextColor(C_DIM,C_BG); lcd.setCursor(24,y+1); lcd.print(clipW(q.name,80)); }
+  lcd.fillRect(3,y,3,QUOTA_ROW_H,q.accent);
+  lcd.setTextColor(C_DIM2,C_BG); lcd.setCursor(18,y+1); lcd.print(label);
+  marker(52,y+9,col,dot);
   int msgX=SCREEN_W-6-textW(msg); if(msgX<msgLeft) msgX=msgLeft;
   lcd.setTextColor(col,C_BG); lcd.setCursor(msgX,y+1); lcd.print(msg);
 }
@@ -527,34 +541,39 @@ void drawQuotaPanel(){
   lcd.fillRect(0,top,SCREEN_W,bottom-top,C_BG); lcd.drawFastHLine(0,top,SCREEN_W,C_HAIR);
   lcd.setTextColor(C_DIM2,C_BG); lcd.setCursor(8,top+3); lcd.print(quotaRows()>0?"配额剩余":"配额剩余 -");
   int y=top+QUOTA_TITLE_H;
+  bool firstGroup=true;
   for(int i=0;i<g_quotaCount;i++){
     QuotaTool& q=g_quota[i];
-    bool named=false, blockedPlaced=false;
+    if(quotaMetricRows(q)<=0)continue;
+    if(!firstGroup){ if(y+QUOTA_GROUP_GAP>bottom)break; y+=QUOTA_GROUP_GAP; }
+    if(y+QUOTA_ROW_H>bottom)break;
+    drawQuotaName(q,y); y+=QUOTA_ROW_H; firstGroup=false;
+    bool blockedPlaced=false;
     if(quotaHasSes(q) && y+QUOTA_ROW_H<=bottom){
-      if(q.blocked.length()&&!q.blockedWeekly){ drawQuotaBlocked(q,y,!named); blockedPlaced=true; }
-      else if(quotaWindowVisible(q.sesUsed,q.sesReset)) drawQuotaGauge(q,"5h",q.sesUsed,q.sesReset,q.sesTok,y,!named);
-      else drawQuotaEmpty(q,"5h",y,!named);
-      named=true; y+=QUOTA_ROW_H;
+      if(q.blocked.length()&&!q.blockedWeekly){ drawQuotaBlocked(q,"5h",y); blockedPlaced=true; }
+      else if(quotaWindowVisible(q.sesUsed,q.sesReset)) drawQuotaGauge(q,"5h",q.sesUsed,q.sesReset,q.sesTok,y);
+      else drawQuotaEmpty(q,"5h",y);
+      y+=QUOTA_ROW_H;
     }
     if(quotaHasWeek(q) && y+QUOTA_ROW_H<=bottom){
-      if(q.blocked.length()&&q.blockedWeekly){ drawQuotaBlocked(q,y,!named); blockedPlaced=true; }
-      else if(quotaWindowVisible(q.wkUsed,q.wkReset)) drawQuotaGauge(q,"周",q.wkUsed,q.wkReset,q.wkTok,y,!named);
-      else drawQuotaEmpty(q,"周",y,!named);
-      named=true; y+=QUOTA_ROW_H;
+      if(q.blocked.length()&&q.blockedWeekly){ drawQuotaBlocked(q,"周",y); blockedPlaced=true; }
+      else if(quotaWindowVisible(q.wkUsed,q.wkReset)) drawQuotaGauge(q,"周",q.wkUsed,q.wkReset,q.wkTok,y);
+      else drawQuotaEmpty(q,"周",y);
+      y+=QUOTA_ROW_H;
     }
     if(quotaHasMonth(q) && y+QUOTA_ROW_H<=bottom){
-      if(quotaWindowVisible(q.monUsed,q.monReset)) drawQuotaGauge(q,"月",q.monUsed,q.monReset,q.monTok,y,!named);
-      else drawQuotaEmpty(q,"月",y,!named);
-      named=true; y+=QUOTA_ROW_H;
+      if(quotaWindowVisible(q.monUsed,q.monReset)) drawQuotaGauge(q,"月",q.monUsed,q.monReset,q.monTok,y);
+      else drawQuotaEmpty(q,"月",y);
+      y+=QUOTA_ROW_H;
     }
-    if(q.blocked.length()&&!blockedPlaced && y+QUOTA_ROW_H<=bottom){ drawQuotaBlocked(q,y,!named); y+=QUOTA_ROW_H; }
+    if(q.blocked.length()&&!blockedPlaced && y+QUOTA_ROW_H<=bottom){ drawQuotaBlocked(q,q.blockedWeekly?"周":"5h",y); y+=QUOTA_ROW_H; }
   }
 }
 
 // ===== 下半屏：token 用量 =====
 // 最下面一条，不跟任务抢地方，高度按行数收缩。
 // 标题下方同时固定显示今日与本月总数；每个 AI 一行：名字 + 占比条 + 当前明细周期用量。
-// 只有工具明细每 3 秒自动切换今日/本月。行数按【本月】固定，切换时中区和上区不会上下跳动；
+// 工具明细由 K4 手动切换今日/本月。行数按【本月】固定，切换时中区和上区不会上下跳动；
 // 一个 AI 今天没碰，今日页显示 '-'，但仍保留它的整月工具行。
 // 占比条用该 AI 的品牌色（和上面的色轨呼应），不用状态色 —— 用量不是状态。
 void drawTokens(){
@@ -871,7 +890,7 @@ void readButtons(){
     if(k1L==HIGH&&k1==LOW){lastKey=now; lastManualPage=now; lastPageSwitch=now; scrollTo(g_scroll-1);}
     if(k2L==HIGH&&k2==LOW){lastKey=now; lastManualPage=now; lastPageSwitch=now; scrollTo(g_scroll+1);}
     if(k3L==HIGH&&k3==LOW){lastKey=now; lastManualPage=now; lastPageSwitch=now; scrollTo(0);}
-    if(k4L==HIGH&&k4==LOW){lastKey=now; lastManualPage=now; lastPageSwitch=now; g_collapsed=!g_collapsed; g_scroll=0; refreshItems(); drawAll();}
+    if(k4L==HIGH&&k4==LOW){lastKey=now; g_showMonthTokens=!g_showMonthTokens; if(lastScreen=="VIEW")drawTokens();}
   }
   k1L=k1;k2L=k2;k3L=k3;k4L=k4;
 }
@@ -892,7 +911,7 @@ void setup(){
   // 各 AI 的品牌色（与桌面端 toolAccent 一致）
   C_ACC_CLA=lcd.color565(217,119,87); C_ACC_COD=lcd.color565(114,123,247); C_ACC_CUR=lcd.color565(155,158,166); C_ACC_DEF=lcd.color565(107,110,117);
   g_fetchMutex=xSemaphoreCreateMutex();
-  connectWiFi(); update(true); lastTokenSwitch=millis();
+  connectWiFi(); update(true);
 }
 void loop(){
   readButtons(); unsigned long now=millis();
@@ -908,10 +927,6 @@ void loop(){
   if(now-lastManualPage>=MANUAL_HOLD_MS && now-lastPageSwitch>=AUTO_PAGE_MS){
     lastPageSwitch=now; int next=nextPageStart(g_scroll); if(next!=g_scroll){ g_scroll=next; drawBody(); }
   }
-  // Token 区使用独立时钟，不受上方任务自动翻页和手动按键影响。
-  if(lastScreen=="VIEW" && now-lastTokenSwitch>=TOKEN_SWITCH_MS){
-    lastTokenSwitch=now; g_showMonthTokens=!g_showMonthTokens; drawTokens();
-  } else if(lastScreen!="VIEW") lastTokenSwitch=now;
   // 顶栏时钟独立局部刷新；不再依赖数据变化触发整屏重画。
   static unsigned long lastClock=0;
   if(lastScreen=="VIEW" && !g_syncState.length() && now-lastClock>=60000){ lastClock=now; drawHeader(); }
