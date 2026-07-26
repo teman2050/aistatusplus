@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         AIStatus+ Claude 额度同步
 // @namespace    aistatusplus
-// @version      1.4
-// @description  在 claude.ai 用你已登录的会话读取「会话/周额度已用 %」，推送给本机 AIStatus+，显示在 Claude Code 下方的额度水位条。cookie 全程不出浏览器。
+// @version      1.7
+// @description  在 claude.ai 用你已登录的会话读取「会话/周额度已用 % + Promotional credit」，推送给本机 AIStatus+。cookie 全程不出浏览器。
 // @match        https://claude.ai/*
 // @run-at       document-idle
 // @grant        GM_xmlhttpRequest
@@ -76,10 +76,16 @@
         roots.push(value);
       }
     };
-    addRoot(document);
-    addRoot(document?.usage);
-    addRoot(document?.data);
-    addRoot(document?.data?.usage);
+    const visit = (value, depth = 0) => {
+      if (!value || typeof value !== "object" || Array.isArray(value) || depth > 3) return;
+      addRoot(value);
+      for (const [key, child] of Object.entries(value)) {
+        if (["data", "usage", "rate_limits", "rateLimits", "limits_by_type"].includes(key)) {
+          visit(child, depth + 1);
+        }
+      }
+    };
+    visit(document);
 
     const percentOf = (value) => {
       const n = Number(value);
@@ -91,25 +97,66 @@
         value.percent ??
           value.used_percent ??
           value.usedPercent ??
+          value.used_percentage ??
+          value.usedPercentage ??
           value.percent_used ??
           value.percentUsed ??
+          value.utilization_pct ??
+          value.utilizationPct ??
           value.utilization,
       );
       if (percent == null) return null;
-      const resetsAt =
+      const rawReset =
         value.resets_at ?? value.resetsAt ?? value.reset_at ?? value.resetAt ?? null;
+      const resetNumber = Number(rawReset);
+      const resetsAt =
+        Number.isFinite(resetNumber) && resetNumber > 0
+          ? new Date(resetNumber > 10_000_000_000 ? resetNumber : resetNumber * 1000).toISOString()
+          : rawReset;
       return { percent: Math.round(percent), resetsAt };
     };
-    const normalizedKind = (limit) =>
-      String(limit?.group ?? limit?.window ?? limit?.type ?? limit?.name ?? limit?.id ?? "")
+    const normalizedKind = (value) =>
+      String(
+        typeof value === "string"
+          ? value
+          : value?.group ?? value?.window ?? value?.type ?? value?.name ?? value?.id ?? "",
+      )
         .trim()
         .toLowerCase()
         .replace(/[\s-]+/g, "_");
-    const sessionKinds = new Set(["session", "five_hour", "fivehour", "5h"]);
-    const weeklyKinds = new Set(["weekly", "week", "seven_day", "sevenday", "7d"]);
+    const isSessionKind = (kind) =>
+      ["session", "five_hour", "fivehour", "5h"].includes(kind) ||
+      kind.startsWith("five_hour_");
+    const weeklyKindRank = (kind) => {
+      if (["weekly", "week", "seven_day", "sevenday", "7d"].includes(kind)) return 2;
+      if (
+        kind.startsWith("weekly_") ||
+        kind.startsWith("week_") ||
+        kind.startsWith("seven_day_") ||
+        kind.startsWith("sevenday_") ||
+        kind.startsWith("7d_")
+      ) {
+        return 1;
+      }
+      return 0;
+    };
 
     let session = null;
     let weekly = null;
+    let weeklyRank = 0;
+    const takeWeekly = (candidate, rank) => {
+      if (!candidate || rank <= 0) return;
+      // Prefer the provider's account-wide seven_day/weekly window. When an account exposes
+      // only model-specific seven_day_* windows, show the most consumed one: it is the first
+      // weekly limit that will actually stop Claude Code.
+      if (
+        rank > weeklyRank ||
+        (rank === weeklyRank && (!weekly || candidate.percent > weekly.percent))
+      ) {
+        weekly = candidate;
+        weeklyRank = rank;
+      }
+    };
     const fields = new Set();
     const groups = new Set();
     for (const usage of roots) {
@@ -120,12 +167,18 @@
         if (kind) groups.add(kind);
         const parsed = windowOf(limit);
         if (!parsed) continue;
-        if (!session && sessionKinds.has(kind)) session = parsed;
-        if (!weekly && weeklyKinds.has(kind)) weekly = parsed;
+        if (!session && isSessionKind(kind)) session = parsed;
+        takeWeekly(parsed, weeklyKindRank(kind));
       }
-      session ||= windowOf(usage.five_hour ?? usage.fiveHour ?? usage.session);
-      // Model-specific seven_day_opus/sonnet windows are intentionally not accepted here.
-      weekly ||= windowOf(usage.seven_day ?? usage.sevenDay ?? usage.weekly);
+      session ||= windowOf(
+        usage.five_hour ?? usage.fiveHour ?? usage.five_hour_window ?? usage.session,
+      );
+      for (const [field, value] of Object.entries(usage)) {
+        const kind = normalizedKind(field);
+        const parsed = windowOf(value);
+        if (!session && isSessionKind(kind)) session = parsed;
+        takeWeekly(parsed, weeklyKindRank(kind));
+      }
     }
 
     const payload = {};
@@ -134,21 +187,91 @@
     return { payload, fields: [...fields].sort(), groups: [...groups].sort() };
   }
 
+  function normalizedCredit(value) {
+    if (typeof value !== "string") return null;
+    const out = value.trim().replace(/\s+/g, " ");
+    return out && out.length <= 32 ? out : null;
+  }
+
+  function promotionalCreditFromUsageDocument(document) {
+    const roots = [
+      document,
+      document?.data,
+      document?.usage,
+      document?.data?.usage,
+      document?.extra_usage,
+      document?.data?.extra_usage,
+    ].filter((value) => value && typeof value === "object");
+    for (const root of roots) {
+      const value = normalizedCredit(
+        root.promotional_credit ??
+          root.promotionalCredit ??
+          root.current_balance ??
+          root.currentBalance,
+      );
+      if (value) return value;
+    }
+    return null;
+  }
+
+  // Claude renders the sum of promotional credits as "Current balance" on /settings/usage and
+  // lists its component Promotional credit grants below. Read only that nearby total as a
+  // fallback; the page text never leaves the browser except for this short display string.
+  function promotionalCreditFromPage() {
+    if (typeof document === "undefined" || !document.body) return null;
+    const text = String(document.body.innerText ?? "");
+    const label = /(?:Current balance|当前余额|目前餘額)/i.exec(text);
+    if (!label) return null;
+    const start = Math.max(0, label.index - 96);
+    const around = text.slice(start, label.index + label[0].length + 96);
+    const localLabel = label.index - start;
+    const before = around.slice(0, localLabel);
+    const after = around.slice(localLabel + label[0].length);
+    const money =
+      /(?:(?:US|CA|AU|HK|SG|NZ)\$|[$€£¥])\s*-?\d[\d,]*(?:\.\d{1,2})?|(?:USD|EUR|GBP|CNY|JPY)\s*-?\d[\d,]*(?:\.\d{1,2})?/gi;
+    const pick = (part, last) => {
+      const matches = [...part.matchAll(money)];
+      const match = last ? matches.at(-1) : matches[0];
+      return normalizedCredit(match?.[0] ?? null);
+    };
+    return pick(before, true) ?? pick(after, false);
+  }
+
   async function readUsage() {
     // 有些账号同时有个人订阅组织和 API 组织。逐个读取，但始终优先当前 chat 账号；
     // 宁可只保留它返回的一个真实窗口，也不静默切换到另一个 API 组织或跨账号拼接。
-    const orgResponse = await jget("organizations", "/api/organizations");
+    const pagePromotionalCredit = promotionalCreditFromPage();
+    let orgResponse;
+    try {
+      orgResponse = await jget("organizations", "/api/organizations");
+    } catch (error) {
+      if (pagePromotionalCredit) return { promotionalCredit: pagePromotionalCredit };
+      throw error;
+    }
     const orgs = orgResponse.data;
-    const list = Array.isArray(orgs) ? orgs : [];
+    const list = Array.isArray(orgs)
+      ? orgs
+      : Array.isArray(orgs?.organizations)
+        ? orgs.organizations
+        : Array.isArray(orgs?.data?.organizations)
+          ? orgs.data.organizations
+        : Array.isArray(orgs?.data)
+          ? orgs.data
+          : [];
     log(`organizations 请求成功（状态码 ${orgResponse.status}，组织数量 ${list.length}）`);
-    const valid = list.filter((o) => o && typeof o === "object" && o.uuid);
+    const orgId = (organization) =>
+      organization?.uuid ?? organization?.id ?? organization?.organization_id ?? null;
+    const hasChat = (organization) =>
+      Array.isArray(organization?.capabilities) &&
+      organization.capabilities.includes("chat");
+    const valid = list.filter((o) => o && typeof o === "object" && orgId(o));
     if (valid.length === 0) {
       warn("organizations 中没有可用组织，无法读取 usage");
       return null;
     }
     const ordered = [
-      ...valid.filter((o) => (o.capabilities || []).includes("chat")),
-      ...valid.filter((o) => !(o.capabilities || []).includes("chat")),
+      ...valid.filter(hasChat),
+      ...valid.filter((o) => !hasChat(o)),
     ];
     const candidates = [];
     for (let index = 0; index < ordered.length; index++) {
@@ -156,18 +279,19 @@
       try {
         usageResponse = await jget(
           `usage ${index + 1}/${ordered.length}`,
-          `/api/organizations/${ordered[index].uuid}/usage`,
+          `/api/organizations/${encodeURIComponent(orgId(ordered[index]))}/usage`,
         );
       } catch (_) {
         warn(`第 ${index + 1} 个组织的 usage 不可用，继续检查下一个`);
         continue;
       }
       const parsed = parseUsageDocument(usageResponse.data);
-      const isChat = (ordered[index].capabilities || []).includes("chat");
+      const promotionalCredit = promotionalCreditFromUsageDocument(usageResponse.data);
+      const isChat = hasChat(ordered[index]);
       log(
         `usage ${index + 1}/${ordered.length} 解析（状态码 ${usageResponse.status}，字段 ${parsed.fields.length ? parsed.fields.join(", ") : "无"}；窗口名 ${parsed.groups.length ? parsed.groups.join(", ") : "无"}；5h ${parsed.payload.session ? "有" : "无"}；周 ${parsed.payload.weekly ? "有" : "无"}）`,
       );
-      candidates.push({ ...parsed, index, isChat });
+      candidates.push({ ...parsed, promotionalCredit, index, isChat });
       if (parsed.payload.session && parsed.payload.weekly) break;
     }
 
@@ -180,8 +304,19 @@
       candidates.find((candidate) => candidate.payload.session) ??
       candidates.find((candidate) => candidate.payload.weekly) ??
       null;
-    const out = best?.payload ?? {};
+    const out = { ...(best?.payload ?? {}) };
+    const promotionalCredit =
+      pagePromotionalCredit ??
+      best?.promotionalCredit ??
+      candidates.find((candidate) => candidate.isChat && candidate.promotionalCredit)
+        ?.promotionalCredit ??
+      null;
+    if (promotionalCredit) out.promotionalCredit = promotionalCredit;
     if (!out.session && !out.weekly) {
+      if (out.promotionalCredit) {
+        warn("未解析到 5h 或周配额；本轮只更新 Promotional credit");
+        return out;
+      }
       warn("所有组织都没有解析到 5h 或周配额；不会上报伪数据");
       return null;
     }
@@ -217,7 +352,7 @@
         timeout: 4000,
         onload: (res) => {
           if (res.status === 200)
-            log(`Claude 额度已同步（会话 ${payload.session?.percent ?? "-"}% · 周 ${payload.weekly?.percent ?? "-"}% → 端口 ${port}）`);
+            log(`Claude 额度已同步（会话 ${payload.session?.percent ?? "-"}% · 周 ${payload.weekly?.percent ?? "-"}% · 促销额度 ${payload.promotionalCredit ?? "-"} → 端口 ${port}）`);
           else {
             warn(`本地端口 ${port} HTTP 失败（状态码 ${res.status}）`);
             tryNext();
@@ -265,6 +400,20 @@
     setTimeout(runAndSchedule, delay);
   }
 
-  log("Claude 额度同步脚本 v1.4 已启动（同步时段 09:00–次日 03:00，每 30 分钟一次）");
+  let lastForegroundSync = 0;
+  const syncOnForeground = () => {
+    const now = Date.now();
+    if (now - lastForegroundSync < 60_000 || !isActiveTime()) return;
+    lastForegroundSync = now;
+    void sync();
+  };
+  if (typeof addEventListener === "function") addEventListener("focus", syncOnForeground);
+  if (typeof document !== "undefined" && document.addEventListener) {
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden) syncOnForeground();
+    });
+  }
+
+  log("Claude 额度同步脚本 v1.7 已启动（同步时段 09:00–次日 03:00，每 30 分钟一次）");
   runAndSchedule();
 })();

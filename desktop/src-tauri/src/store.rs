@@ -286,6 +286,29 @@ pub struct QuotaUsage {
     pub week_tokens: u64,
     #[serde(default)]
     pub month_tokens: u64,
+    /// A browser userscript has sampled this account-level reading from the provider website.
+    /// Such a reading includes other computers/cloud work and therefore outranks the local
+    /// rollout watcher until its window expires. Persisted and relayed so restarts do not
+    /// immediately replace it with one machine's older view.
+    #[serde(default)]
+    pub authoritative: bool,
+    /// Provider-side account extras sampled by the browser userscripts. Claude labels the
+    /// component grants as "Promotional credit"; older quota.json files used the inaccurate
+    /// `current_balance` name, which remains a read-only migration alias.
+    #[serde(
+        default,
+        alias = "current_balance",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub promotional_credit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_credits: Option<u32>,
+    #[serde(default)]
+    pub reset_credits_expire_at: i64,
+    /// Last successful provider-side extras sample. Promotional-credit-only readings are retained
+    /// for one day across restarts; reset credits additionally remain valid until their own expiry.
+    #[serde(default)]
+    pub extras_updated_at: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -323,7 +346,7 @@ pub struct TaskView {
 fn display_name(tool_id: &str) -> String {
     match tool_id {
         "claude_code" => "Claude Code".to_string(),
-        "codex" => "Codex".to_string(),
+        "codex" => "ChatGPT".to_string(),
         "cursor" => "Cursor".to_string(),
         other => {
             let mut chars = other.chars();
@@ -368,7 +391,13 @@ fn load_quota(dir: &Path) -> HashMap<String, QuotaUsage> {
         .unwrap_or_default();
     let now = now_epoch();
     let alive = |reset: i64| reset > 0 && reset > now;
-    map.retain(|_, q| alive(q.h5_reset) || alive(q.week_reset) || alive(q.month_reset));
+    map.retain(|_, q| {
+        alive(q.h5_reset)
+            || alive(q.week_reset)
+            || alive(q.month_reset)
+            || alive(q.reset_credits_expire_at)
+            || (q.extras_updated_at > 0 && q.extras_updated_at >= now - 24 * 60 * 60)
+    });
     map
 }
 
@@ -510,6 +539,44 @@ impl Store {
                 self.quota_tokens_dirty = false;
                 self.last_quota_save = Some(Instant::now());
             }
+        }
+    }
+
+    /// Local watcher fallback for providers that also have an account-level browser snapshot.
+    /// Once a still-live authoritative reading exists, a local rollout may keep contributing
+    /// token deltas but must not replace the provider-wide percentage/reset pair.
+    pub fn set_quota_usage_fallback(&mut self, tool_id: &str, usage: QuotaUsage) {
+        let now = now_epoch();
+        // ChatGPT's browser source currently owns its weekly window. Do not let an unrelated
+        // local 5h fallback keep an expired weekly snapshot authoritative forever.
+        let authoritative_alive = self
+            .quota_usage
+            .get(tool_id)
+            .is_some_and(|q| q.authoritative && q.week_reset > now);
+        if !authoritative_alive {
+            let mut usage = usage;
+            if let Some(provider) = self.quota_usage.get(tool_id) {
+                // A rollout fallback only owns quota windows. Account extras come from the
+                // browser and must survive local activity, even when the browser did not return
+                // a usable weekly window in the same sample.
+                let extras_fresh =
+                    provider.extras_updated_at > 0
+                        && provider.extras_updated_at >= now - 24 * 60 * 60;
+                if extras_fresh {
+                    usage.promotional_credit = provider.promotional_credit.clone();
+                }
+                let reset_credits_live =
+                    provider.reset_credits_expire_at > now
+                        || (provider.reset_credits_expire_at <= 0 && extras_fresh);
+                if reset_credits_live {
+                    usage.reset_credits = provider.reset_credits;
+                    usage.reset_credits_expire_at = provider.reset_credits_expire_at;
+                }
+                if usage.promotional_credit.is_some() || usage.reset_credits.is_some() {
+                    usage.extras_updated_at = provider.extras_updated_at;
+                }
+            }
+            self.set_quota_usage(tool_id, Some(usage));
         }
     }
 
@@ -921,6 +988,48 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn provider_wide_quota_blocks_local_fallback_until_the_window_expires() {
+        let future = now_epoch() + 86400;
+        let mut s = Store::new();
+        let mut web = qu(0.0, 0, 32.0, future);
+        web.authoritative = true;
+        s.set_quota_usage("codex", Some(web));
+        s.set_quota_usage_fallback("codex", qu(0.0, 0, 91.0, future));
+        assert_eq!(s.quota_usage_snapshot()["codex"].week_used, 32.0);
+
+        let mut expired = s.quota_usage_snapshot()["codex"].clone();
+        expired.week_reset = now_epoch() - 1;
+        s.set_quota_usage("codex", Some(expired));
+        s.set_quota_usage_fallback("codex", qu(0.0, 0, 47.0, future + 86400));
+        let got = &s.quota_usage_snapshot()["codex"];
+        assert_eq!(got.week_used, 47.0);
+        assert!(!got.authoritative);
+    }
+
+    #[test]
+    fn local_fallback_keeps_live_browser_reset_credits() {
+        let now = now_epoch();
+        let future = now + 14 * 86400;
+        let mut s = Store::new();
+        let mut browser = qu(0.0, 0, 0.0, 0);
+        browser.reset_credits = Some(2);
+        browser.reset_credits_expire_at = future;
+        browser.extras_updated_at = now;
+        s.set_quota_usage("codex", Some(browser));
+
+        s.set_quota_usage_fallback("codex", qu(0.0, 0, 47.0, future));
+        let got = &s.quota_usage_snapshot()["codex"];
+        assert_eq!(got.week_used, 47.0, "local weekly fallback should still update");
+        assert_eq!(
+            got.reset_credits,
+            Some(2),
+            "local rollout must not erase browser reset credits"
+        );
+        assert_eq!(got.reset_credits_expire_at, future);
+        assert_eq!(got.extras_updated_at, now);
+    }
+
     /// Clearing must reach the disk too, or the cleared value would come back on restart.
     #[test]
     fn quota_clear_is_persisted() {
@@ -985,7 +1094,7 @@ mod tests {
         fs::write(
             quota_path(&dir),
             format!(
-                r#"{{"codex":{{"h5_used":62.5,"h5_reset":{future},"week_used":41.0,"week_reset":{future}}}}}"#
+                r#"{{"codex":{{"h5_used":62.5,"h5_reset":{future},"week_used":41.0,"week_reset":{future},"current_balance":"$88.00"}}}}"#
             ),
         )
         .unwrap();
@@ -996,6 +1105,7 @@ mod tests {
         assert_eq!(codex.h5_used, 62.5);
         assert_eq!(codex.month_used, 0.0); // no monthly window -> stays "no such number"
         assert_eq!(codex.month_reset, 0);
+        assert_eq!(codex.promotional_credit.as_deref(), Some("$88.00"));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1235,7 +1345,7 @@ mod tests {
         let tools = s.tools_snapshot();
         assert_eq!(tools.len(), 1);
         assert_eq!(tools[0].tool_id, "codex");
-        assert_eq!(tools[0].tool_name, "Codex");
+        assert_eq!(tools[0].tool_name, "ChatGPT");
         assert_eq!(tools[0].status, "connected");
     }
 

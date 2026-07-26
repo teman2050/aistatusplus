@@ -8,8 +8,11 @@ import {
   aggregateQuota,
   aggregateUsage,
   blockedQuotaDisplay,
+  claudeCalibrationReady,
+  claudeCalibrationTitle,
   formatBlockedQuota,
   formatCountdown,
+  formatInferredReset,
   formatUsageTokens,
   formatWindowCountdown,
   formatWindowReset,
@@ -18,6 +21,7 @@ import {
   quotaRemaining,
   quotaWindowVisible,
 } from "../aggregate";
+import { residentToolIds, residentUsageToolIds } from "../tools";
 import type { NodeSnapshot, TaskInfo, ToolInfo } from "../types";
 
 const NOW = new Date("2026-07-16T12:00:00+08:00").getTime();
@@ -250,8 +254,66 @@ describe("aggregateQuota", () => {
     const out = aggregateQuota([n], NOW);
     expect(out).toHaveLength(1);
     expect(out[0].toolId).toBe("codex");
-    expect(out[0].toolName).toBe("Codex"); // named, not a raw id
+    expect(out[0].toolName).toBe("ChatGPT"); // named, not a raw id
     expect(out[0].windows[0].used).toBe(20);
+  });
+
+  it("keeps the newest provider extras even when no quota window is present", () => {
+    const older = node({
+      id: "old",
+      quota_usage: {
+        claude_code: {
+          h5_used: 0,
+          h5_reset: 0,
+          week_used: 0,
+          week_reset: 0,
+          current_balance: "$88.00",
+          extras_updated_at: 100,
+        },
+        codex: {
+          h5_used: 0,
+          h5_reset: 0,
+          week_used: 0,
+          week_reset: 0,
+          reset_credits: 2,
+          reset_credits_expire_at: epoch("2026-08-08T12:00:00+08:00"),
+          extras_updated_at: 100,
+        },
+      },
+    });
+    const newer = node({
+      id: "new",
+      quota_usage: {
+        claude_code: {
+          h5_used: 0,
+          h5_reset: 0,
+          week_used: 0,
+          week_reset: 0,
+          promotional_credit: "$102.30",
+          extras_updated_at: 200,
+        },
+        codex: {
+          h5_used: 0,
+          h5_reset: 0,
+          week_used: 0,
+          week_reset: 0,
+          reset_credits: 1,
+          reset_credits_expire_at: epoch("2026-08-09T12:00:00+08:00"),
+          extras_updated_at: 200,
+        },
+      },
+    });
+
+    const out = aggregateQuota([older, newer], NOW);
+    expect(out.find((entry) => entry.toolId === "claude_code")).toMatchObject({
+      promotionalCredit: "$102.30",
+      windows: [],
+    });
+    expect(out.find((entry) => entry.toolId === "codex")).toMatchObject({
+      resetCredits: 1,
+      resetCreditsExpireAt: epoch("2026-08-09T12:00:00+08:00"),
+      windows: [],
+    });
   });
 
   it("prefers the resident reading over a connected tool's copy", () => {
@@ -270,7 +332,7 @@ describe("aggregateQuota", () => {
     const ids = ["claude_code", "codex", "cursor"];
     const out = aggregateQuota([node({ tools: [] })], NOW, ids);
     expect(out.map((e) => e.toolId)).toEqual(ids);
-    expect(out.map((e) => e.toolName)).toEqual(["Claude Code", "Codex", "Cursor"]);
+    expect(out.map((e) => e.toolName)).toEqual(["Claude Code", "ChatGPT", "Cursor"]);
     expect(out.every((e) => e.windows.length === 0 && !e.blocked)).toBe(true);
   });
 
@@ -361,10 +423,10 @@ describe("aggregateUsage", () => {
 
   it("names a tool from the ledger even when it isn't connected", () => {
     // Codex closed: its month total is in the ledger but it's absent from tools[].
-    // It must still read "Codex", not the raw id.
+    // It must still read "ChatGPT", not the raw id.
     const nodes = [node({ tools: [], usage: { tools: [{ id: "codex", d: 0, m: 147_000_000 }] } })];
     const out = aggregateUsage(nodes);
-    expect(out.tools[0].name).toBe("Codex");
+    expect(out.tools[0].name).toBe("ChatGPT");
     expect(out.tools[0].month).toBe(147_000_000);
   });
 
@@ -411,7 +473,7 @@ describe("aggregateUsage", () => {
   it("keeps provider order regardless of monthly usage", () => {
     const nodes = [
       node({
-        tools: [tool(), tool({ tool_id: "codex", tool_name: "Codex" })],
+        tools: [tool(), tool({ tool_id: "codex", tool_name: "ChatGPT" })],
         usage: {
           tools: [
             { id: "claude_code", d: 900, m: 10 },
@@ -421,6 +483,137 @@ describe("aggregateUsage", () => {
       }),
     ];
     expect(aggregateUsage(nodes).tools.map((t) => t.id)).toEqual(["claude_code", "codex"]);
+  });
+
+  it("keeps the newest inferred Claude reset record across machines", () => {
+    const nodes = [
+      node({
+        id: "a",
+        usage: {
+          tools: [],
+          quota_resets: {
+            h5: { last: 100, next: 500 },
+            week: { last: 200, next: 600 },
+            month: { last: 300, next: 700 },
+          },
+        },
+      }),
+      node({
+        id: "b",
+        usage: {
+          tools: [],
+          quota_resets: {
+            h5: { last: 150, next: 450 },
+            week: { last: 180, next: 650 },
+            month: { last: 350, next: 680 },
+          },
+        },
+      }),
+    ];
+
+    expect(aggregateUsage(nodes).quotaResets).toEqual({
+      h5: { last: 150, next: 500 },
+      week: { last: 200, next: 650 },
+      month: { last: 350, next: 700 },
+    });
+  });
+
+  it("uses empty reset records for older nodes", () => {
+    const out = aggregateUsage([node()]);
+    expect(out.quotaResets).toEqual({
+      h5: { last: 0, next: 0 },
+      week: { last: 0, next: 0 },
+      month: { last: 0, next: 0 },
+    });
+    expect(claudeCalibrationReady(out.calibration)).toBe(false);
+  });
+
+  it("uses the newest ready previous-week Claude calibration", () => {
+    const out = aggregateUsage([
+      node({
+        id: "a",
+        usage: {
+          tools: [],
+          claude_equivalent_calibration: {
+            source_week: "2026-W28",
+            tokens: 1_000_000,
+            percent: 50,
+            tokens_per_percent: 20_000,
+          },
+        },
+      }),
+      node({
+        id: "b",
+        usage: {
+          tools: [],
+          claude_equivalent_calibration: {
+            source_week: "2026-W29",
+            tokens: 2_400_000,
+            percent: 80,
+            tokens_per_percent: 30_000,
+          },
+        },
+      }),
+    ]);
+    expect(out.calibration.source_week).toBe("2026-W29");
+    expect(out.calibration.tokens_per_percent).toBe(30_000);
+    expect(claudeCalibrationReady(out.calibration)).toBe(true);
+    expect(claudeCalibrationTitle(out.calibration)).toContain(
+      "2.4m ÷ 80.0%",
+    );
+  });
+});
+
+describe("formatInferredReset", () => {
+  it("shows a future same-day reset as a clock", () => {
+    expect(
+      formatInferredReset(
+        { last: epoch("2026-07-16T07:00:00+08:00") * 1000, next: epoch("2026-07-16T15:30:00+08:00") * 1000 },
+        NOW,
+      ),
+    ).toBe("15:30");
+  });
+
+  it("marks a past observed reset and includes its date", () => {
+    expect(
+      formatInferredReset(
+        { last: epoch("2026-07-15T11:00:00+08:00") * 1000, next: 0 },
+        NOW,
+      ),
+    ).toBe("↺7/15 11:00");
+  });
+
+  it("shows an honest dash when no reset has been observed", () => {
+    expect(formatInferredReset({ last: 0, next: 0 }, NOW)).toBe("—");
+  });
+});
+
+describe("resident usage tools", () => {
+  it("adds Claude Design and Claude Chat only to token usage", () => {
+    const enabled = { claude_code: true, codex: true, cursor: true };
+    expect(residentToolIds(enabled, [])).toEqual(["claude_code", "codex", "cursor"]);
+    expect(residentUsageToolIds(enabled, [])).toEqual([
+      "claude_code",
+      "claude_design",
+      "claude_chat",
+      "codex",
+      "cursor",
+    ]);
+  });
+
+  it("renders equivalent rows in the token section without empty quota rows", () => {
+    const html = renderToStaticMarkup(
+      createElement(FullBoard, {
+        state: { nodes: [node({ tools: [tool()] })], source: "local", error: "" },
+        toolsEnabled: { claude_code: true, codex: false, cursor: false },
+      }),
+    );
+    const sections = html.match(/<section class="full-sec">.*?<\/section>/gs) ?? [];
+    expect(sections).toHaveLength(2);
+    expect(sections[0]).not.toContain("Claude Design");
+    expect(sections[0]).not.toContain("Claude Chat");
+    expect(sections[1]).toContain("Claude Design");
+    expect(sections[1]).toContain("Claude Chat");
   });
 });
 
@@ -453,7 +646,7 @@ describe("nodeToolGroups", () => {
       tools: [
         tool({ tool_id: "cursor", tool_name: "Cursor" }),
         tool({ tool_id: "claude_code", tool_name: "Claude Code" }),
-        tool({ tool_id: "codex", tool_name: "Codex" }),
+        tool({ tool_id: "codex", tool_name: "ChatGPT" }),
       ],
     });
     expect(nodeToolGroups(n).map((group) => group.tool.tool_id)).toEqual([
@@ -505,6 +698,47 @@ describe("formatBlockedQuota", () => {
 });
 
 describe("FullBoard blocked quota rendering", () => {
+  it("renders Claude promotional credit and ChatGPT reset-card expiry as separate account extras", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(NOW);
+    try {
+      const extrasNode = node({
+        quota_usage: {
+          claude_code: {
+            h5_used: 0,
+            h5_reset: 0,
+            week_used: 0,
+            week_reset: 0,
+            promotional_credit: "$102.30",
+            extras_updated_at: 200,
+          },
+          codex: {
+            h5_used: 0,
+            h5_reset: 0,
+            week_used: 0,
+            week_reset: 0,
+            reset_credits: 1,
+            reset_credits_expire_at: epoch("2026-08-09T12:00:00+08:00"),
+            extras_updated_at: 200,
+          },
+        },
+      });
+      const html = renderToStaticMarkup(
+        createElement(FullBoard, {
+          state: { nodes: [extrasNode], source: "local", error: "" },
+          toolsEnabled: { claude_code: true, codex: true, cursor: false },
+        }),
+      );
+      expect(html).toContain("促销额度");
+      expect(html).toContain("$102.30");
+      expect(html).toContain("重置卡");
+      expect(html).toContain("有效期");
+      expect(html).toContain("8/9");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("uses the hook clock as a 5h countdown when no sampled epoch exists", () => {
     vi.useFakeTimers();
     vi.setSystemTime(NOW);
@@ -526,7 +760,7 @@ describe("FullBoard blocked quota rendering", () => {
       const quotaHtml = html.match(/<section class="full-sec">.*?<\/section>/s)?.[0] ?? "";
       expect(quotaHtml.match(/full-gauge exhausted/g)).toHaveLength(1);
       expect(quotaHtml.match(/full-quota-win">5h/g)).toHaveLength(1);
-      expect(quotaHtml.match(/暂无数据/g)).toHaveLength(1);
+      expect(quotaHtml).not.toContain("暂无数据");
       expect(quotaHtml.match(/Claude Code/g)).toHaveLength(1);
     } finally {
       vi.useRealTimers();
@@ -557,7 +791,7 @@ describe("FullBoard blocked quota rendering", () => {
     }
   });
 
-  it("keeps Claude weekly visible as no-data when only the real 5h reading is known", () => {
+  it("hides Claude weekly when only the real 5h reading is known", () => {
     vi.useFakeTimers();
     vi.setSystemTime(NOW);
     try {
@@ -582,10 +816,10 @@ describe("FullBoard blocked quota rendering", () => {
       const quotaHtml = html.match(/<section class="full-sec">.*?<\/section>/s)?.[0] ?? "";
       expect(html).toContain('<span class="full-quota-win">5h</span>');
       expect(quotaHtml.match(/full-quota-group/g)).toHaveLength(1);
-      expect(quotaHtml.match(/class="full-quota-metric"/g)).toHaveLength(2);
+      expect(quotaHtml.match(/class="full-quota-metric"/g)).toHaveLength(1);
       expect(quotaHtml.match(/Claude Code/g)).toHaveLength(1);
-      expect(html).toContain('<span class="full-quota-win">周</span>');
-      expect(html).toContain('<span class="full-quota-reset">暂无数据</span>');
+      expect(html).not.toContain('<span class="full-quota-win">周</span>');
+      expect(html).not.toContain('<span class="full-quota-reset">暂无数据</span>');
       // Full-view gauge rows show a bare countdown (no "7/16" date), leaving room for tokens.
       expect(html).toContain("3h00m");
       expect(html).not.toContain("7/16");

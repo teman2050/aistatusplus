@@ -498,7 +498,13 @@ pub fn start(store: Arc<Mutex<Store>>) {
             // recently active, so an idle Codex doesn't resurface stale quota on a hidden tool.
             if recent {
                 if let Some(usage) = latest_rate_limits(&base) {
-                    store.lock().unwrap().set_quota_usage("codex", Some(usage));
+                    // The rollout is a useful startup fallback, but a ChatGPT userscript sample
+                    // covers cloud tasks and other computers. Do not overwrite that account-wide
+                    // reading while its window is still live.
+                    store
+                        .lock()
+                        .unwrap()
+                        .set_quota_usage_fallback("codex", usage);
                 }
             }
             // 会话累计 token → 日/月账本。比状态扫描慢一档：用量不需要 2s 的新鲜度，

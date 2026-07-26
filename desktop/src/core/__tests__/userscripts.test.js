@@ -10,6 +10,10 @@ const CURSOR_SCRIPT = new URL(
   "../../../adapters/cursor/aistatusplus-cursor-usage.user.js",
   import.meta.url,
 );
+const CHATGPT_SCRIPT = new URL(
+  "../../../adapters/chatgpt/aistatusplus-chatgpt-usage.user.js",
+  import.meta.url,
+);
 
 class ActiveDate extends Date {
   constructor(...args) {
@@ -29,7 +33,7 @@ function response(status, body) {
   };
 }
 
-async function runUserscript(path, fetchImpl, gmImpl) {
+async function runUserscript(path, fetchImpl, gmImpl, extraContext = {}) {
   const posts = [];
   const logs = [];
   const warnings = [];
@@ -44,6 +48,7 @@ async function runUserscript(path, fetchImpl, gmImpl) {
     Set,
     String,
     Array,
+    encodeURIComponent,
     fetch: fetchImpl,
     setTimeout: () => 0,
     clearTimeout: () => {},
@@ -56,6 +61,7 @@ async function runUserscript(path, fetchImpl, gmImpl) {
       if (gmImpl) gmImpl(options);
       else options.onload({ status: 200 });
     },
+    ...extraContext,
   });
   runInContext(readFileSync(path, "utf8"), context);
   for (let i = 0; i < 12; i++) await Promise.resolve();
@@ -122,6 +128,271 @@ describe("Claude quota userscript", () => {
       session: { percent: 88, resetsAt: "2026-07-16T19:10:00Z" },
     });
     expect(result.warnings.some((line) => line.includes("避免跨账号拼接"))).toBe(true);
+  });
+
+  it("accepts wrapped organizations, alternate ids, nested rate limits, and epoch resets", async () => {
+    const result = await runUserscript(CLAUDE_SCRIPT, async (url) => {
+      if (url === "/api/organizations") {
+        return response(200, {
+          organizations: [{ organization_id: "chat account", capabilities: ["chat"] }],
+        });
+      }
+      expect(url).toBe("/api/organizations/chat%20account/usage");
+      return response(200, {
+        data: {
+          rate_limits: {
+            five_hour_window: {
+              used_percentage: 0,
+              reset_at: 1_785_000_000,
+            },
+            seven_day_window: {
+              used_percentage: 55,
+              reset_at: 1_785_600_000_000,
+            },
+          },
+        },
+      });
+    });
+    expect(result.posts).toEqual([
+      {
+        session: { percent: 0, resetsAt: "2026-07-25T17:20:00.000Z" },
+        weekly: { percent: 55, resetsAt: "2026-08-01T16:00:00.000Z" },
+      },
+    ]);
+  });
+
+  it("uses a model-specific seven-day window when Claude omits the account-wide weekly field", async () => {
+    const result = await runUserscript(CLAUDE_SCRIPT, async (url) => {
+      if (url === "/api/organizations") {
+        return response(200, [{ uuid: "current", capabilities: ["chat"] }]);
+      }
+      return response(200, {
+        five_hour: {
+          utilization_pct: 46,
+          reset_at: "2026-07-24T05:00:00Z",
+        },
+        seven_day_opus: {
+          utilization_pct: 20,
+          reset_at: "2026-07-29T03:20:00Z",
+        },
+        seven_day_sonnet: {
+          utilization_pct: 63,
+          reset_at: "2026-07-30T03:20:00Z",
+        },
+      });
+    });
+
+    expect(result.posts).toEqual([
+      {
+        session: { percent: 46, resetsAt: "2026-07-24T05:00:00Z" },
+        weekly: { percent: 63, resetsAt: "2026-07-30T03:20:00Z" },
+      },
+    ]);
+  });
+
+  it("accepts the current utilization_pct schema and labels the page total as promotional credit", async () => {
+    const document = {
+      body: {
+        innerText:
+          "Usage credits\n$0.00 spent\n$16.00\nMonthly spend limit\n$102.30\nCurrent balance · Auto-reload",
+      },
+      hidden: false,
+      addEventListener: () => {},
+    };
+    const result = await runUserscript(
+      CLAUDE_SCRIPT,
+      async (url) => {
+        if (url === "/api/organizations") {
+          return response(200, [{ uuid: "current", capabilities: ["chat"] }]);
+        }
+        return response(200, {
+          five_hour: {
+            utilization_pct: 36,
+            reset_at: "2026-07-24T05:00:00Z",
+          },
+          seven_day: {
+            utilization_pct: 8,
+            reset_at: "2026-07-30T03:20:00Z",
+          },
+        });
+      },
+      undefined,
+      { document },
+    );
+
+    expect(result.posts).toEqual([
+      {
+        session: { percent: 36, resetsAt: "2026-07-24T05:00:00Z" },
+        weekly: { percent: 8, resetsAt: "2026-07-30T03:20:00Z" },
+        promotionalCredit: "$102.30",
+      },
+    ]);
+  });
+});
+
+describe("ChatGPT account usage userscript", () => {
+  it("uploads the provider-wide weekly window from the current wham response", async () => {
+    const result = await runUserscript(CHATGPT_SCRIPT, async (url, options) => {
+      expect(options.credentials).toBe("include");
+      if (url === "/backend-api/wham/rate-limit-reset-credits") {
+        return response(200, {
+          available_count: 1,
+          total_earned_count: 1,
+          credits: [
+            {
+              status: "available",
+              expires_at: "2026-08-09T16:00:00Z",
+            },
+          ],
+        });
+      }
+      expect(url).toBe("/backend-api/wham/usage");
+      return response(200, {
+        plan_type: "plus",
+        rate_limit: {
+          primary_window: {
+            used_percent: 64,
+            limit_window_seconds: 18_000,
+            reset_at: 1_785_000_000,
+          },
+          secondary_window: {
+            used_percent: 27.5,
+            limit_window_seconds: 604_800,
+            reset_at: 1_785_600_000,
+          },
+        },
+      });
+    });
+    expect(result.posts).toEqual([
+      {
+        weekly: {
+          percent: 27.5,
+          resetsAt: "2026-08-01T16:00:00.000Z",
+        },
+        resetCredits: 1,
+        resetCreditsExpireAt: "2026-08-09T16:00:00.000Z",
+      },
+    ]);
+  });
+
+  it("uses the provider's available_count when the credit list disagrees", async () => {
+    const result = await runUserscript(CHATGPT_SCRIPT, async (url) => {
+      if (url === "/backend-api/wham/rate-limit-reset-credits") {
+        return response(200, {
+          available_count: 1,
+          credits: [
+            { status: "available", expires_at: "2026-08-10T16:00:00Z" },
+            { status: "available", expires_at: "2026-08-09T16:00:00Z" },
+          ],
+        });
+      }
+      return response(500, {});
+    });
+
+    expect(result.posts).toEqual([
+      {
+        resetCredits: 1,
+        resetCreditsExpireAt: "2026-08-09T16:00:00.000Z",
+      },
+    ]);
+  });
+
+  it("does not invent a reset-card count from credits when available_count is absent", async () => {
+    const result = await runUserscript(CHATGPT_SCRIPT, async (url) => {
+      if (url === "/backend-api/wham/rate-limit-reset-credits") {
+        return response(200, {
+          credits: [
+            { status: "available", expires_at: "2026-08-09T16:00:00Z" },
+          ],
+        });
+      }
+      return response(500, {});
+    });
+
+    expect(result.posts).toEqual([]);
+    expect(result.warnings).toContain(
+      "[AIStatus+] ChatGPT 重置卡字段结构已变化；本轮不覆盖历史数据",
+    );
+  });
+
+  it("refreshes reset credits when the ChatGPT tab returns to the foreground", async () => {
+    let focusHandler = null;
+    let availableCount = 1;
+    const result = await runUserscript(
+      CHATGPT_SCRIPT,
+      async (url) => {
+        if (url === "/backend-api/wham/rate-limit-reset-credits") {
+          return response(200, {
+            available_count: availableCount,
+            credits: Array.from({ length: availableCount }, (_, index) => ({
+              status: "available",
+              expires_at: `2026-08-${String(9 + index).padStart(2, "0")}T16:00:00Z`,
+            })),
+          });
+        }
+        return response(500, {});
+      },
+      undefined,
+      {
+        addEventListener: (event, handler) => {
+          if (event === "focus") focusHandler = handler;
+        },
+        document: {
+          hidden: false,
+          addEventListener: () => {},
+        },
+      },
+    );
+    expect(result.posts[0].resetCredits).toBe(1);
+
+    availableCount = 2;
+    focusHandler();
+    for (let i = 0; i < 8; i++) await Promise.resolve();
+    await new Promise((resolve) => setImmediate(resolve));
+
+    expect(result.posts.at(-1).resetCredits).toBe(2);
+  });
+
+  it("accepts camelCase wrappers but never promotes a short window to weekly", async () => {
+    const wrapped = await runUserscript(CHATGPT_SCRIPT, async (url) =>
+      url.includes("rate-limit-reset-credits")
+        ? response(500, {})
+        : response(200, {
+        data: {
+          usage: {
+            rateLimit: {
+              primaryWindow: {
+                usedPercent: 20,
+                limitWindowSeconds: 18_000,
+                resetAt: 1_785_000_000,
+              },
+              secondaryWindow: {
+                usedPercent: 31,
+                limitWindowSeconds: 604_800,
+                resetAt: 1_785_600_000,
+              },
+            },
+          },
+        },
+        }),
+    );
+    expect(wrapped.posts[0].weekly.percent).toBe(31);
+
+    const shortOnly = await runUserscript(CHATGPT_SCRIPT, async (url) =>
+      url.includes("rate-limit-reset-credits")
+        ? response(500, {})
+        : response(200, {
+        rate_limit: {
+          primary_window: {
+            used_percent: 99,
+            limit_window_seconds: 18_000,
+            reset_at: 1_785_000_000,
+          },
+        },
+        }),
+    );
+    expect(shortOnly.posts).toHaveLength(0);
+    expect(shortOnly.warnings.some((line) => line.includes("不覆盖历史数据"))).toBe(true);
   });
 });
 
@@ -322,6 +593,26 @@ describe("relay quota formatting", () => {
   });
 });
 
+describe("relay page metadata", () => {
+  it("uses the same non-empty data-list favicon in the Rust and PHP boards", () => {
+    const web = readFileSync(new URL("../../../../web/board.html", import.meta.url), "utf8");
+    const php = readFileSync(
+      new URL("../../../../relay/php/board.html", import.meta.url),
+      "utf8",
+    );
+    const iconPattern =
+      /<link rel="icon" type="image\/svg\+xml" href="(data:image\/svg\+xml,[^"]+)" \/>/;
+    const webIcon = web.match(iconPattern)?.[1];
+    const phpIcon = php.match(iconPattern)?.[1];
+    expect(webIcon).toBeTruthy();
+    expect(phpIcon).toBe(webIcon);
+    expect(webIcon).toContain("%3Ccircle");
+    expect(webIcon).toContain("%3Cpath");
+    expect(web).not.toContain('rel="icon" href="data:,"');
+    expect(php).not.toContain('rel="icon" href="data:,"');
+  });
+});
+
 describe("full quota layout", () => {
   it("groups quota windows and reserves complete name and reset columns", () => {
     const css = readFileSync(new URL("../../styles.css", import.meta.url), "utf8");
@@ -330,22 +621,36 @@ describe("full quota layout", () => {
     expect(css).toMatch(/\.full-quota-group\s*\{[^}]*display:\s*grid;/s);
     expect(css).toMatch(/\.full-quota-metric\s*\{[^}]*display:\s*grid;/s);
     expect(css).toMatch(
-      /\.full-use-row\s*\{[^}]*display:\s*grid;[^}]*grid-template-columns:\s*74px minmax\(0, 1fr\) 46px;/s,
+      /\.full-use-row\s*\{[^}]*display:\s*grid;[^}]*grid-template-columns:\s*88px minmax\(0, 1fr\) 46px;/s,
     );
     expect(css).toMatch(/\.full-gauge\s*\{[^}]*width:\s*auto;[^}]*min-width:\s*0;/s);
     expect(css).not.toMatch(/\.full-gauge\s*\{[^}]*width:\s*100%;/s);
-    // Windows full view stacks the tool name on its own line, so each quota row uses the whole
-    // width for its 5 columns: window label | gauge | pct | reset countdown | window tokens.
+    // Windows full view stacks the tool name on its own line, while preserving all five metric
+    // columns: window label | gauge | pct | reset countdown | window tokens. Full mode is slightly
+    // wider than normal/compact so Windows text scaling cannot push the two right columns outside.
     expect(winCss).toMatch(/\.board\.win \.full-quota-group\s*\{[^}]*display:\s*block;/s);
-    expect(winCss).toContain(
-      "grid-template-columns: 18px minmax(20px, 1fr) 31px 68px 40px;",
-    );
     expect(winCss).toMatch(/\.board\.win \.full-quota-group\s*\{[^}]*padding-right:\s*14px;/s);
-    expect(winCss).toContain("grid-template-columns: 52px minmax(0, 1fr) 46px;");
+    expect(winCss).toContain("grid-template-columns: 60px minmax(0, 1fr) 46px;");
+    expect(winCss).toContain("grid-template-columns: 18px minmax(40px, 1fr) 31px 125px 45px;");
     expect(winCss).toMatch(/\.board\.win \.full-quota-metrics\s*\{[^}]*gap:\s*0;/s);
-    expect(winCss).toMatch(/\.board\.win \.full-quota-metric\s*\{[^}]*min-height:\s*11px;/s);
+    expect(winCss).toMatch(/\.board\.win \.full-quota-metric\s*\{[^}]*min-height:\s*8px;/s);
+    expect(winCss).toMatch(/\.board\.win \.full-quota-name\s*\{[^}]*margin-bottom:\s*2px;/s);
+    expect(winCss).toMatch(/\.board\.win \.full-quota-group \+ \.full-quota-group\s*\{[^}]*margin-top:\s*2px;/s);
+    expect(winCss).toMatch(
+      /\.board\.win\.full \.tool-name,\s*\.board\.win\.full \.full-quota-name,\s*\.board\.win\.full \.full-use-name\s*\{[^}]*font-size:\s*7px;[^}]*font-weight:\s*400;[^}]*color:\s*var\(--dim\);/s,
+    );
+    expect(winCss).toMatch(
+      /\.board\.win\.full \.task-time,\s*\.board\.win\.full \.task-tokens,\s*\.board\.win\.full \.full-use-total\s*\{[^}]*font-size:\s*7px;[^}]*font-weight:\s*600;[^}]*color:\s*var\(--fg\);/s,
+    );
+    expect(winCss).toMatch(/\.board\.win\.full \.full-quota-reset,\s*\.board\.win\.full \.full-quota-tokens\s*\{[^}]*font-size:\s*7px;[^}]*font-weight:\s*400;[^}]*color:\s*var\(--dim2\);/s);
+    expect(winCss).toMatch(/\.board\.win \.full-quota-reset\s*\{[^}]*text-align:\s*left;[^}]*text-overflow:\s*clip;/s);
+    expect(winCss).toMatch(/\.board\.win \.full-quota-tokens\s*\{[^}]*display:\s*block;[^}]*text-align:\s*right;[^}]*text-overflow:\s*clip;/s);
+    expect(winCss).not.toMatch(/\.board\.win \.full-quota-tokens\s*\{[^}]*display:\s*none;/s);
+    expect(winCss).toMatch(/\.board\.win \.full-node-name\s*\{[^}]*font-size:\s*7px;[^}]*font-weight:\s*560;/s);
+    expect(winCss).toMatch(/\.board\.win\.full \.tool-section\s*\{[^}]*padding-top:\s*4px;[^}]*padding-bottom:\s*4px;/s);
+    expect(winCss).toMatch(/\.board\.win\.full \.task-row\s*\{[^}]*min-height:\s*12px;[^}]*line-height:\s*12px;/s);
     expect(winCss).toMatch(/\.board\.win \.full-sec-title,[^}]*white-space:\s*nowrap;/s);
-    expect(app).toContain("const WINDOWS_FULL_WIDGET_WIDTH = 260;");
+    expect(app).toContain("const WINDOWS_FULL_WIDGET_WIDTH = 304;");
     expect(app).toContain(
       "const targetWidth = IS_WINDOWS && full ? WINDOWS_FULL_WIDGET_WIDTH : WIDGET_WIDTH;",
     );
@@ -353,40 +658,98 @@ describe("full quota layout", () => {
   });
 
   it("keeps the 4-inch screen aligned with the desktop task, quota, and token sections", () => {
+    const appPackage = JSON.parse(
+      readFileSync(new URL("../../../package.json", import.meta.url), "utf8"),
+    );
+    const app = readFileSync(new URL("../../App.tsx", import.meta.url), "utf8");
     const firmware = readFileSync(
       new URL("../../../../firmware/aistatus_large_screen/aistatus_large_screen.ino", import.meta.url),
       "utf8",
     );
-    expect(firmware).toContain('lcd.print("Token 用量")');
+    const firmwareVersion = firmware.match(/#define AISTATUS_VERSION "([^"]+)"/)?.[1];
+    const firstFunction = firmware.indexOf("uint16_t accentFor(");
+    const failureKindDeclaration = firmware.indexOf("enum FailureKind");
+    expect(app).toContain("v{appPackage.version}");
+    expect(firmwareVersion).toBe(appPackage.version);
+    expect(failureKindDeclaration).toBeGreaterThan(-1);
+    expect(failureKindDeclaration).toBeLessThan(firstFunction);
+    expect(firmware).toContain('lcd.print("AISTATUS+ v" AISTATUS_VERSION)');
+    expect(firmware).toContain('lcd.print("TOKEN")');
     expect(firmware).toContain('addQuota("cursor","Cursor",C_ACC_CUR);');
     expect(firmware).toContain('JsonObject residentQuota=n["quota_usage"].as<JsonObject>();');
-    expect(firmware).toContain("const unsigned long AUTO_PAGE_MS=3000");
-    expect(firmware).not.toContain("TOKEN_SWITCH_MS");
-    expect(firmware).toContain('if(k4L==HIGH&&k4==LOW){lastKey=now; g_showMonthTokens=!g_showMonthTokens; if(lastScreen=="VIEW")drawTokens();}');
-    expect(firmware).toContain("long long value = g_showMonthTokens ? u.m : u.d;");
+    expect(firmware).toContain("enum ScreenPage : uint8_t { PAGE_QUOTA, PAGE_TASKS, PAGE_TOKEN, PAGE_COUNT };");
+    expect(firmware).toContain("const int QUOTA_CARD_H=80, QUOTA_CARD_GAP=8;");
+    expect(firmware).toContain("const int TASK_ROW_H=26, TASK_ROWS_PER_PAGE=9, MAX_TASK_PAGES=20;");
+    expect(firmware).toContain("void drawQuotaCard(const QuotaTool& q,int y)");
+    expect(firmware).toContain("void drawTaskContent()");
+    expect(firmware).toContain("void drawTokenContent()");
+    expect(firmware).toContain("bool buttonPressed(ButtonState& b,unsigned long now)");
+    expect(firmware).toContain("b.armed=false; // 必须稳定释放后才重新上膛");
+    expect(firmware).toContain("BUTTON_RETRIGGER_GUARD_MS=350");
+    expect(firmware).toContain("if(p1)changePage(-1);");
+    expect(firmware).toContain("if(p2)changePage(1);");
+    expect(firmware).toContain('help=String("K1 <  K2 >  K3 ")+action+"  K4 HOLD";');
+    expect(firmware).toContain("WiFi.disconnect(true,false)");
+    expect(firmware).toContain("if(g_wifiReconnectAttempts>3) restartWiFiRadio();");
+    expect(firmware).toContain("http.useHTTP10(true);");
+    expect(firmware).toContain('http.addHeader("Accept-Encoding","identity");');
+    expect(firmware).toContain('http.addHeader("Connection","close");');
+    expect(firmware).toContain("http.setReuse(false); http.setConnectTimeout(4000); http.setTimeout(4000);");
+    expect(firmware).toContain("const int FETCH_ERR_EMPTY=-1006, FETCH_ERR_TRUNCATED=-1007, FETCH_ERR_NOT_JSON=-1008;");
+    expect(firmware).toContain("bool validateResponseBody(int& resultCode,int httpStatus,const String& payload)");
+    expect(firmware).toContain("action=response_body_retry");
+    expect(firmware).toContain("if(g_transportFailures>=TRANSPORT_FAIL_RESET) g_transportRecoveryPending=true;");
+    expect(firmware).toContain("void drawFailureScreen(FailureKind kind,int code,const String& detail)");
+    expect(firmware).toContain('lcd.print("完整日志: USB 串口 115200")');
+    expect(firmware).toContain('else if(!lastScreen.startsWith("ERR:")) drawMsg("WiFi","正在重新连接",C_YELLOW);');
+    expect(firmware).toContain("const int FETCH_ERR_PARSE=-1001");
+    expect(firmware).toContain("if(code==FETCH_ERR_PARSE || code==FETCH_ERR_EMPTY || code==FETCH_ERR_TRUNCATED || code==FETCH_ERR_NOT_JSON)return FAIL_DATA;");
+    expect(firmware).toContain("if(code<0 && code>-1000)return FAIL_TRANSPORT;");
+    expect(firmware).not.toContain('if(code==-2) next="数据异常";');
+    expect(firmware).not.toContain("code!=-2");
+    expect(firmware).toContain('if(kind==FAIL_DATA) next="数据异常 "+g_lastParseCode;');
+    expect(firmware).toContain('else if(kind==FAIL_HTTP) next="中转异常";');
+    expect(firmware).toContain("DeserializationError jsonError=deserializeJson(doc,payload);");
+    expect(firmware).toContain('const char* code=(int)jsonError.code()==1?"B01":((int)jsonError.code()==2?"B02":"J01");');
+    expect(firmware).toContain('return failParse("S02","missing_ok",payload);');
+    expect(firmware).toContain('return failParse("S04","missing_nodes",payload);');
+    expect(firmware).toContain('Serial.printf("[AISP][%lu][ERROR_BEGIN]');
+    expect(firmware).toContain('Serial.printf("[AISP][%lu][ERROR_BODY_BEGIN]');
+    expect(firmware).toContain("Serial.write((const uint8_t*)payload.c_str(),actualBytes);");
+    expect(firmware).toContain('Serial.printf("[AISP][%lu][ERROR_END]');
+    expect(firmware).toContain('Serial.printf("[AISP][%lu][HTTP]');
+    expect(firmware).toContain('Serial.printf("[AISP][%lu][PARSE_OK]');
+    expect(firmware).toContain('const char* responseHeaders[]={"Content-Type","Content-Length","Content-Encoding","Transfer-Encoding"};');
+    expect(firmware).toContain("if(httpCode>0)payload=http.getString();");
+    expect(firmware).toContain('"数据异常 "+g_lastParseCode');
+    expect(firmware).toContain('if(!doc["nodes"].is<JsonArray>())');
+    expect(firmware).toContain("HTTPClient::errorToString(code)");
+    expect(firmware).toContain("g_failureKindStreak<FETCH_FAIL_GRACE");
+    expect(firmware).toContain('Serial.printf("[AISP][%lu][FAIL]');
+    expect(firmware).toContain('Serial.printf("[AISP][%lu][UI] redraw=full');
+    expect(firmware).toContain("if(fetchIsHung(now))");
+    expect(firmware).toContain("if(g_manualRestartPending && now-g_manualRestartAt>=MANUAL_RESTART_DELAY_MS){ ESP.restart(); return; }");
+    expect(firmware).toContain("#define SHOW_CHATGPT_5H 0");
+    expect(firmware).toContain('return id.indexOf("chatgpt")>=0 || name.indexOf("chatgpt")>=0;');
+    expect(firmware).toContain('bool quotaSupportsSession(const QuotaTool& q){ return SHOW_CHATGPT_5H || !isChatGPT(q); }');
     expect(firmware).toContain("const int FETCH_FAIL_GRACE=3");
-    expect(firmware).toContain("if(!g_hasSnapshot)");
+    expect(firmware).toContain("drawFailureScreen(kind,code,detail);");
     expect(firmware).toContain('next="重连中"');
     expect(firmware).toContain("String bodySig=buildBodySig(), quotaSig=buildQuotaSig(), tokenSig=buildTokenSig();");
-    expect(firmware).toContain("if(bodyChanged){ refreshItems(); drawBody(); }");
-    expect(firmware).toContain("if(quotaChanged) drawQuotaPanel();");
-    expect(firmware).toContain("if(tokenChanged) drawTokens();");
+    expect(firmware).toContain("if(quotaChanged)drawSummaryQuota();");
+    expect(firmware).toContain("if(bodyChanged || nodeCountChanged)drawSummaryTasks();");
+    expect(firmware).toContain("if(tokenChanged)drawSummaryTokens();");
+    expect(firmware).toContain("if(g_page==PAGE_QUOTA && quotaChanged)drawQuotaContent();");
     expect(firmware).toContain("RUN_BLINK_MS=1000");
     expect(firmware).toContain("lastBlink=now; g_blinkOn=!g_blinkOn; redrawRunningMarkers();");
     expect(firmware).not.toContain("steps*RUN_BLINK_MS");
     expect(firmware).toContain('xTaskCreatePinnedToCore(fetchWorker,"aisp-fetch",12288,nullptr,1,nullptr,0)');
     expect(firmware).toContain("consumeFetchResult();");
     expect(firmware).not.toContain("update(false);");
-    expect(firmware).toContain('String detail = g_showMonthTokens ? String("本月明细") : String("今日明细");');
-    expect(firmware).toContain('String dayText = g_dayTotal>0 ? fmtTokens(g_dayTotal) : String("-");');
-    expect(firmware).toContain('String monthText = g_monTotal>0 ? fmtTokens(g_monTotal) : String("-");');
+    expect(firmware).toContain('String day=g_dayTotal>0?fmtTokens(g_dayTotal):String("-");');
+    expect(firmware).toContain('String mon=g_monTotal>0?fmtTokens(g_monTotal):String("-");');
     expect(firmware).toContain('if(rem<0) return String(moment);');
-    expect(firmware).toContain('cd.replace(" · ","·");');
     expect(firmware).toContain('if(vs=="running")return 3;');
-    expect(firmware).toContain("const int QUOTA_TITLE_H=22, QUOTA_ROW_H=18, QUOTA_GROUP_GAP=4;");
-    expect(firmware).toContain("void drawQuotaName(const QuotaTool& q,int y)");
-    expect(firmware).toContain("drawQuotaGauge(const QuotaTool& q,const char* label,double used,long reset,long long tok,int y)");
-    expect(firmware).toContain("lcd.setTextColor(C_DIM2,C_BG); lcd.setCursor(18,y+1); lcd.print(label);");
     expect(firmware).toContain('String r=fmtElapsed(tk.sec); String tt=fmtTokens(tk.tok); if(tt.length())r+=" · "+tt;');
   });
 });
@@ -407,7 +770,7 @@ describe("relay settings", () => {
 });
 
 describe("provider display order", () => {
-  it("uses Claude Code, Codex, Cursor on the server board and API", () => {
+  it("uses Claude Code, ChatGPT, Cursor on the server board and API", () => {
     const board = readFileSync(
       new URL("../../../../relay/php/board.html", import.meta.url),
       "utf8",
@@ -417,9 +780,49 @@ describe("provider display order", () => {
       "utf8",
     );
     expect(board).toContain('const TOOL_ORDER=["claude_code","codex","cursor"]');
+    expect(board).toContain('codex:"ChatGPT"');
+    expect(relay).toContain("$tool['tool_name'] = 'ChatGPT'");
     expect(board).toContain("const tools=orderedTools(n.tools)");
     expect(board).toContain("tools=orderedTools(u.tools)");
     expect(board).toContain("tools=orderedTools(w.tools)");
     expect(relay.match(/usort\(\$toolsOut, 'compare_tools'\)/g)).toHaveLength(2);
+  });
+});
+
+describe("release version synchronization", () => {
+  it("keeps every desktop manifest and the 4-inch firmware on one version", () => {
+    const packageJson = JSON.parse(
+      readFileSync(new URL("../../../package.json", import.meta.url), "utf8"),
+    );
+    const packageLock = JSON.parse(
+      readFileSync(new URL("../../../package-lock.json", import.meta.url), "utf8"),
+    );
+    const tauriConfig = JSON.parse(
+      readFileSync(new URL("../../../src-tauri/tauri.conf.json", import.meta.url), "utf8"),
+    );
+    const cargoToml = readFileSync(
+      new URL("../../../src-tauri/Cargo.toml", import.meta.url),
+      "utf8",
+    );
+    const cargoLock = readFileSync(
+      new URL("../../../src-tauri/Cargo.lock", import.meta.url),
+      "utf8",
+    );
+    const firmware = readFileSync(
+      new URL("../../../../firmware/aistatus_large_screen/aistatus_large_screen.ino", import.meta.url),
+      "utf8",
+    );
+    const cargoVersion = cargoToml.match(/\[package\][\s\S]*?version = "([^"]+)"/)?.[1];
+    const cargoLockVersion = cargoLock.match(
+      /\[\[package\]\]\s+name = "aistatusplus"\s+version = "([^"]+)"/,
+    )?.[1];
+    const firmwareVersion = firmware.match(/#define AISTATUS_VERSION "([^"]+)"/)?.[1];
+
+    expect(packageLock.version).toBe(packageJson.version);
+    expect(packageLock.packages[""].version).toBe(packageJson.version);
+    expect(tauriConfig.version).toBe(packageJson.version);
+    expect(cargoVersion).toBe(packageJson.version);
+    expect(cargoLockVersion).toBe(packageJson.version);
+    expect(firmwareVersion).toBe(packageJson.version);
   });
 });

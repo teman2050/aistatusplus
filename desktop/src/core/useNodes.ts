@@ -32,6 +32,13 @@ interface RelaySummary {
   fetched_at: number;
 }
 
+// Compatibility key for duplicate relay records created before display names were separated from
+// identity. It intentionally ignores only whitespace/case; arbitrary renames are resolved by the
+// server's registered-device-token binding, not by guessing in the UI.
+function canonicalMachineName(name: string): string {
+  return name.trim().toLocaleLowerCase().replace(/\s+/gu, "");
+}
+
 /**
  * This machine (live) plus every OTHER relay node, sorted by name. The relay's own — possibly
  * stale or offline — echo of this machine is dropped in favour of the live local copy, so the
@@ -42,12 +49,12 @@ export function mergeLocalAndRelay(
   local: NodeSnapshot | null,
   relayNodes: NodeSnapshot[],
 ): NodeSnapshot[] {
-  const localName = local?.name.trim().toLocaleLowerCase() ?? "";
+  const localName = local ? canonicalMachineName(local.name) : "";
   const others = local
     ? relayNodes.filter(
         (n) =>
           n.id !== local.id &&
-          (!localName || n.name.trim().toLocaleLowerCase() !== localName),
+          (!localName || canonicalMachineName(n.name) !== localName),
       )
     : relayNodes;
   const merged = local ? [local, ...others] : others;

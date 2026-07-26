@@ -1,4 +1,5 @@
 mod claude;
+mod claude_equivalent;
 mod claude_hooks;
 mod codex;
 mod codex_notify;
@@ -120,28 +121,68 @@ fn render_rings_rgba(statuses: &[String], phase: f32) -> (Vec<u8>, u32, u32) {
     (buf, w, h)
 }
 
-/// Show/hide the floating widget (also writes to config and persists).
+fn selected_floating_label(config: &Config) -> &'static str {
+    if config.floating_surface == "hud" {
+        "hud"
+    } else {
+        "main"
+    }
+}
+
+fn apply_floating_windows<R: tauri::Runtime>(app: &tauri::AppHandle<R>, config: &Config) {
+    let selected = selected_floating_label(config);
+    for label in ["main", "hud"] {
+        if let Some(win) = app.get_webview_window(label) {
+            let _ = win.set_always_on_top(config.always_on_top);
+            if config.floating_visible && label == selected {
+                let _ = win.show();
+            } else {
+                let _ = win.hide();
+            }
+        }
+    }
+}
+
+/// Show/hide the selected floating widget (also writes to config and persists).
 fn toggle_floating<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     let visible = app
-        .get_webview_window("main")
-        .map(|w| w.is_visible().unwrap_or(false))
+        .try_state::<ConfigState>()
+        .and_then(|state| {
+            let cfg = state.0.lock().ok()?;
+            app.get_webview_window(selected_floating_label(&cfg))
+                .map(|w| w.is_visible().unwrap_or(false))
+        })
         .unwrap_or(false);
     apply_floating(app, !visible);
 }
 
-/// Apply the floating widget's visibility and persist it.
+/// Apply the selected floating widget's visibility and persist it.
 fn apply_floating<R: tauri::Runtime>(app: &tauri::AppHandle<R>, visible: bool) {
-    if let Some(win) = app.get_webview_window("main") {
-        if visible {
-            let _ = win.show();
-            let _ = win.set_focus();
-        } else {
-            let _ = win.hide();
-        }
-    }
     if let Some(state) = app.try_state::<ConfigState>() {
         let mut cfg = state.0.lock().unwrap();
         cfg.floating_visible = visible;
+        apply_floating_windows(app, &cfg);
+        if visible {
+            if let Some(win) = app.get_webview_window(selected_floating_label(&cfg)) {
+                let _ = win.set_focus();
+            }
+        }
+        if let Some(dir) = app.try_state::<ConfigDir>() {
+            config::save(&dir.0, &cfg);
+        }
+        let _ = app.emit("config-changed", cfg.clone());
+    }
+}
+
+fn select_floating_surface<R: tauri::Runtime>(app: &tauri::AppHandle<R>, surface: &str) {
+    if let Some(state) = app.try_state::<ConfigState>() {
+        let mut cfg = state.0.lock().unwrap();
+        cfg.floating_surface = if surface == "hud" { "hud" } else { "classic" }.to_string();
+        cfg.floating_visible = true;
+        apply_floating_windows(app, &cfg);
+        if let Some(win) = app.get_webview_window(selected_floating_label(&cfg)) {
+            let _ = win.set_focus();
+        }
         if let Some(dir) = app.try_state::<ConfigDir>() {
             config::save(&dir.0, &cfg);
         }
@@ -338,6 +379,7 @@ fn set_config(
     if config.node_id.trim().is_empty() {
         config.node_id = state.0.lock().unwrap().node_id.clone();
     }
+    config.floating_surface = config::normalize_floating_surface(&config.floating_surface);
     config.view_mode = config::normalize_view_mode(&config.view_mode, config.compact);
     config.compact = config.view_mode == "compact";
     config::save(&dir.0, &config);
@@ -377,21 +419,25 @@ fn set_config(
         );
         std::thread::spawn(move || device::apply(store, enabled, port, &token));
     }
-    if let Some(win) = app.get_webview_window("main") {
-        let _ = win.set_always_on_top(config.always_on_top);
-        if config.floating_visible {
-            let _ = win.show();
-        } else {
-            let _ = win.hide();
-        }
-    }
+    apply_floating_windows(&app, &config);
     let _ = app.emit("config-changed", config);
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let store = Arc::new(Mutex::new(store::Store::new()));
-    tauri::Builder::default()
+    let mut builder = tauri::Builder::default();
+    #[cfg(desktop)]
+    {
+        // Register this first: a duplicate launch must exit before it starts another API server,
+        // watcher set, or usage writer against the shared app-config directory.
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            // Launching the app again is also the user's request to bring back the widget.
+            // This follows the persisted classic/HUD selection and focuses that surface.
+            apply_floating(app, true);
+        }));
+    }
+    builder
         .plugin(tauri_plugin_opener::init())
         .invoke_handler(tauri::generate_handler![
             get_config,
@@ -421,7 +467,7 @@ pub fn run() {
             let api_port = server::start(store.clone(), API_PORTS).unwrap_or(0);
             let _ = std::fs::write(dir.join("api_port"), api_port.to_string());
             app.manage(ApiPort(api_port));
-            app.manage(ConfigDir(dir));
+            app.manage(ConfigDir(dir.clone()));
 
             // start background services
             watcher::start(store.clone());
@@ -431,6 +477,7 @@ pub fn run() {
             relay_client::start_pull(cfg.clone(), relay_cache.clone());
             app.manage(RelayCache(relay_cache));
             claude::start(store.clone());
+            claude_equivalent::start(store.clone(), dir);
             codex::start(store.clone());
             device::apply(
                 store.clone(),
@@ -512,12 +559,31 @@ pub fn run() {
             let handle = app.handle();
             let en = config.language == "en";
             let float_label = if en { "Toggle floating window" } else { "显示 / 隐藏悬浮窗" };
+            let classic_label = if en { "Use classic floating UI" } else { "切换到经典悬浮窗" };
+            let hud_label = if en { "Use HUD floating UI" } else { "切换到 HUD 悬浮仪表" };
             let quit_label = if en { "Quit" } else { "退出" };
             let float_item =
                 tauri::menu::MenuItem::with_id(handle, "float", float_label, true, None::<&str>)?;
+            let classic_item = tauri::menu::MenuItem::with_id(
+                handle,
+                "surface_classic",
+                classic_label,
+                true,
+                None::<&str>,
+            )?;
+            let hud_item = tauri::menu::MenuItem::with_id(
+                handle,
+                "surface_hud",
+                hud_label,
+                true,
+                None::<&str>,
+            )?;
             let quit_item =
                 tauri::menu::MenuItem::with_id(handle, "quit", quit_label, true, None::<&str>)?;
-            let tray_menu = tauri::menu::Menu::with_items(handle, &[&float_item, &quit_item])?;
+            let tray_menu = tauri::menu::Menu::with_items(
+                handle,
+                &[&float_item, &classic_item, &hud_item, &quit_item],
+            )?;
             // initial tray icon is the plain white ring (the update thread overwrites it by status), to avoid a green-logo flash at startup
             let (rgba, w, h) = render_rings_rgba(&["white".to_string()], 0.0);
             let init_icon = tauri::image::Image::new_owned(rgba, w, h);
@@ -539,6 +605,8 @@ pub fn run() {
                 })
                 .on_menu_event(|app, event| match event.id.as_ref() {
                     "float" => toggle_floating(app),
+                    "surface_classic" => select_floating_surface(app, "classic"),
+                    "surface_hud" => select_floating_surface(app, "hud"),
                     "quit" => app.exit(0),
                     _ => {}
                 })
@@ -561,21 +629,21 @@ pub fn run() {
                 });
             }
 
-            // floating widget: apply config (always-on-top, visibility) and dock to the top-right
-            if let Some(win) = app.get_webview_window("main") {
-                let _ = win.set_always_on_top(config.always_on_top);
-                if let Ok(Some(monitor)) = win.current_monitor() {
-                    let msize = monitor.size();
-                    let mpos = monitor.position();
-                    let wwidth = win.outer_size().map(|s| s.width).unwrap_or(300);
-                    let x = mpos.x + msize.width.saturating_sub(wwidth + 24) as i32;
-                    let y = mpos.y + 48;
-                    let _ = win.set_position(tauri::PhysicalPosition::new(x, y));
-                }
-                if !config.floating_visible {
-                    let _ = win.hide();
+            // Both floating surfaces start in the same top-right dock; only the selected one is shown.
+            for label in ["main", "hud"] {
+                if let Some(win) = app.get_webview_window(label) {
+                    let _ = win.set_always_on_top(config.always_on_top);
+                    if let Ok(Some(monitor)) = win.current_monitor() {
+                        let msize = monitor.size();
+                        let mpos = monitor.position();
+                        let wwidth = win.outer_size().map(|s| s.width).unwrap_or(344);
+                        let x = mpos.x + msize.width.saturating_sub(wwidth + 24) as i32;
+                        let y = mpos.y + 48;
+                        let _ = win.set_position(tauri::PhysicalPosition::new(x, y));
+                    }
                 }
             }
+            apply_floating_windows(app.handle(), &config);
             Ok(())
         })
         .run(tauri::generate_context!())

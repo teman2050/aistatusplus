@@ -192,6 +192,23 @@ export default function Panel() {
           <Toggle on={cfg.floating_visible} onClick={() => update({ floating_visible: !cfg.floating_visible })} />
         </div>
         <div className="row panel-mode-row">
+          <span>{t("floating_ui")}</span>
+          <span className="seg">
+            <button
+              className={cfg.floating_surface === "classic" ? "on" : ""}
+              onClick={() => update({ floating_surface: "classic", floating_visible: true })}
+            >
+              {t("floating_classic")}
+            </button>
+            <button
+              className={cfg.floating_surface === "hud" ? "on" : ""}
+              onClick={() => update({ floating_surface: "hud", floating_visible: true })}
+            >
+              {t("floating_hud")}
+            </button>
+          </span>
+        </div>
+        <div className="row panel-mode-row">
           <span>{t("view_mode")}</span>
           <span className="seg">
             {VIEW_MODES.map((m) => (

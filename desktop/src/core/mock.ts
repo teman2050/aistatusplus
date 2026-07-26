@@ -5,7 +5,7 @@ export function mockSnapshot(): Snapshot {
     network: "ok",
     tools: [
       { tool_id: "claude_code", tool_name: "Claude Code", status: "connected", updated_at: "" },
-      { tool_id: "codex", tool_name: "Codex", status: "connected", updated_at: "" },
+      { tool_id: "codex", tool_name: "ChatGPT", status: "connected", updated_at: "" },
       { tool_id: "cursor", tool_name: "Cursor", status: "connected", updated_at: "" },
     ],
     tasks: [
@@ -24,9 +24,10 @@ export function mockSnapshot(): Snapshot {
  */
 export function mockNodes(): NodeSnapshot[] {
   const snap = mockSnapshot();
-  const soon = Math.floor(Date.now() / 1000) + 2 * 3600 + 29 * 60;
-  const nextWeek = Math.floor(Date.now() / 1000) + 3 * 86400;
-  const cycleEnd = Math.floor(Date.now() / 1000) + 14 * 86400; // Cursor 的计费周期末
+  const nowMs = Date.now();
+  const soon = Math.floor(nowMs / 1000) + 2 * 3600 + 29 * 60;
+  const nextWeek = Math.floor(nowMs / 1000) + 3 * 86400;
+  const cycleEnd = Math.floor(nowMs / 1000) + 14 * 86400; // Cursor 的计费周期末
   return [
     {
       id: "mock-a",
@@ -53,8 +54,21 @@ export function mockNodes(): NodeSnapshot[] {
       ],
       tasks: snap.tasks,
       usage: {
+        claude_equivalent_calibration: {
+          source_week: "2026-W29",
+          tokens: 2_400_000,
+          percent: 80,
+          tokens_per_percent: 30_000,
+        },
+        quota_resets: {
+          h5: { last: nowMs - 2 * 3600_000, next: nowMs + 3 * 3600_000 },
+          week: { last: nowMs - 4 * 86400_000, next: nowMs + 3 * 86400_000 },
+          month: { last: nowMs - 25 * 86400_000, next: nowMs + 6 * 86400_000 },
+        },
         tools: [
           { id: "claude_code", d: 1_240_000, m: 48_300_000 },
+          { id: "claude_design", d: 620_000, m: 5_480_000 },
+          { id: "claude_chat", d: 180_000, m: 1_720_000 },
           { id: "codex", d: 470_000, m: 12_900_000 },
         ],
       },

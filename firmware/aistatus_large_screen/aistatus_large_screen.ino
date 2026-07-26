@@ -1,19 +1,14 @@
 // AIStatus+ 外接屏幕端固件（读中转聚合，节点→工具→任务）
 // 数据源：RELAY_URL = 中转 /api/nodes/summary（HTTPS + X-Token 访问令牌）。读到所有电脑。
-// 画面三段：上=设备与当前任务（可滚动），中=所有 AI 的统一配额剩余，下=token 用量。
+// 画面三页：常驻总览 + 配额 / 任务 / Token 详情。K1/K2 翻页，K3 执行当前页动作。
 //
-// 配色只做一件事：让你一眼看出哪台需要你。
-//   绿环 = 闲置，没事           （空心，最安静）
-//   闪烁绿环 = 运行中           （与桌面端旋转圆环同语义）
-//   红点 = 需要你：等待输入 / 出错 / 配额耗尽
-//   灰环 = 失联
-// 除状态点外不用彩色：设备名、工具名、活动文本一律灰阶。
+// 状态色只表达配额程度与任务状态；AI 标识色只用于 3px 色条、代号和 Token 柱图。
+//   绿 = 充足 / 运行中，黄 = 配额偏低，红 = 告急 / 等待输入 / 出错，灰 = 失联或弱信息。
 //
 // 配额：显示到恢复时刻的倒计时（如「剩 2h29m · 15:10」），倒计时归零即转绿显示「配额已恢复」，
 //       并继续 3s 轮询等中转把 paused 放掉。倒计时靠 NTP 对时（TZ_INFO），未对上时只显示恢复时刻。
 //
-// K4 切换 Token 今日/本月明细；任务超过一页时每 3s 自动翻页。
-// K1/K2 手动翻任务页、闲置 6s 恢复自动，K3 回顶。纯展示。
+// K1 上一页，K2 下一页，K3=刷新/任务翻页/Token 范围，K4 长按息屏。
 // 硬件：ESP32-S3 + ST7796 320x480（4.0 寸 SPI 模块 40002），rotation=0，efontCN_16 中文。
 // 依赖：LovyanGFX、ArduinoJson(>=7)。首次复制 user_config.example.h -> user_config.h 填 WiFi/令牌。
 
@@ -25,8 +20,11 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 #include <freertos/task.h>
+#include <esp_system.h>
+#include <esp_heap_caps.h>
 #include <time.h>
 #include "user_config.h"
+#define AISTATUS_VERSION "1.1.27"
 #ifndef USE_CJK_FONT
 #define USE_CJK_FONT 1
 #endif
@@ -42,6 +40,9 @@
 #ifndef LCD_RGB_ORDER
 #define LCD_RGB_ORDER false
 #endif
+#ifndef SHOW_CHATGPT_5H
+#define SHOW_CHATGPT_5H 0
+#endif
 
 constexpr int SCREEN_W = 320;
 constexpr int SCREEN_H = 480;
@@ -49,7 +50,9 @@ constexpr int SCREEN_H = 480;
 // 前置声明：Arduino 会把自动生成的函数原型插到「第一个函数」之前，
 // 而下面有函数以 const Node&/Task&/Item& 为参数，原型会跑到 struct 定义之前。
 // 先声明这些类型即可（引用参数用不完整类型合法），否则报 'Node does not name a type'。
-struct Task; struct Tool; struct Node; struct Item; struct QuotaTool;
+struct Task; struct Tool; struct Node; struct Item; struct QuotaTool; struct UseTool;
+// 自定义返回值/参数类型必须在 Arduino 自动生成函数原型之前完整定义。
+enum FailureKind : uint8_t { FAIL_NONE, FAIL_AUTH, FAIL_DATA, FAIL_HTTP, FAIL_TRANSPORT, FAIL_WIFI, FAIL_INTERNAL };
 
 // ===== 屏幕配置 =====
 class LGFX : public lgfx::LGFX_Device {
@@ -72,10 +75,17 @@ LGFX lcd;
 #define KEY2 5
 #define KEY3 6
 #define KEY4 7
-bool k1L=HIGH,k2L=HIGH,k3L=HIGH,k4L=HIGH; unsigned long lastKey=0; const unsigned long DEBOUNCE=120;
+struct ButtonState {
+  uint8_t pin;
+  bool rawState, stableState, armed;
+  unsigned long rawChangedAt, lastPressAt;
+};
+ButtonState k1Button={KEY1,HIGH,HIGH,true,0,0}, k2Button={KEY2,HIGH,HIGH,true,0,0};
+ButtonState k3Button={KEY3,HIGH,HIGH,true,0,0}, k4Button={KEY4,HIGH,HIGH,true,0,0};
+const unsigned long BUTTON_DEBOUNCE_MS=45, BUTTON_RETRIGGER_GUARD_MS=350;
 
 // ===== 颜色（对齐桌面端 styles.css：近黑底 + 灰阶文字层次）=====
-uint16_t C_BG,C_FG,C_DIM,C_DIM2,C_HAIR,C_DEVBG,C_GREEN,C_YELLOW,C_RED;
+uint16_t C_BG,C_PANEL,C_CARD,C_FG,C_DIM,C_DIM2,C_MUTED,C_HAIR,C_DEVBG,C_TRACK,C_GREEN,C_YELLOW,C_RED;
 uint16_t C_ACC_CLA,C_ACC_COD,C_ACC_CUR,C_ACC_DEF;   // 各 AI 品牌强调色（工具左侧色轨）
 uint16_t accentFor(const String& tid){
   if(tid=="claude_code")return C_ACC_CLA; if(tid=="codex")return C_ACC_COD; if(tid=="cursor")return C_ACC_CUR; return C_ACC_DEF;
@@ -114,45 +124,70 @@ struct Tool { String id, name, quota; uint16_t accent; double wkPct, sesPct, mon
 struct Node { String name; bool online; String net; Tool tools[MAX_TOOLS]; int toolCount; };
 Node g_nodes[MAX_NODES]; int g_nodeCount=0;
 
-// ===== 全局 AI 配额（中区）=====
+// ===== 全局 AI 配额（总览 / 配额页）=====
 // 所有节点最近上报的数据按 tool_id 聚合：同一个 AI 只显示一份；used 保留小数，最终剩余量按 floor(100-used) 显示。
 #define MAX_QTOOLS 6
 struct QuotaTool {
   String id, name, blocked;
+  String promotionalCredit;
   uint16_t accent;
   double wkUsed, sesUsed, monUsed;
-  long wkReset, sesReset, monReset, blockedReset;
+  long wkReset, sesReset, monReset, blockedReset, resetCreditsExpireAt, extrasUpdatedAt;
   long long sesTok, wkTok, monTok;   // 各窗口本期已用 token（跨机相加）
+  int resetCredits;                  // <0 = 没有读数；0 = 真实的 0 张
   bool blockedWeekly;
 };
 QuotaTool g_quota[MAX_QTOOLS]; int g_quotaCount=0;
+struct QuotaStable {
+  bool valid;
+  double used, candidateUsed;
+  long reset, candidateReset;
+  long long tok, candidateTok;
+  uint8_t candidateCount, missingCount;
+};
+QuotaStable g_primaryStable[3]={};
 
 int findQuota(const String& id){ for(int i=0;i<g_quotaCount;i++) if(g_quota[i].id==id) return i; return -1; }
 int addQuota(const String& id,const String& name,uint16_t accent){
   if(g_quotaCount>=MAX_QTOOLS) return -1;
   QuotaTool& q=g_quota[g_quotaCount]; q.id=id; q.name=name; q.blocked=""; q.accent=accent;
   q.wkUsed=-1; q.sesUsed=-1; q.monUsed=-1; q.wkReset=0; q.sesReset=0; q.monReset=0; q.blockedReset=0;
-  q.sesTok=0; q.wkTok=0; q.monTok=0; q.blockedWeekly=false;
+  q.sesTok=0; q.wkTok=0; q.monTok=0; q.promotionalCredit=""; q.resetCredits=-1;
+  q.resetCreditsExpireAt=0; q.extrasUpdatedAt=0; q.blockedWeekly=false;
   return g_quotaCount++;
 }
 
-// ===== token 用量（下半屏）=====
+// ===== token 用量（总览 / TOKEN 页）=====
 // 桌面端按自然日/自然月累计后上报；这里把所有电脑的同一个 AI 加在一起 —— 要的是「我一共烧了多少」。
 // known=false：这个 AI 报不出 token 数（Cursor 会话存在 SQLite 里，拿不到），显示 — 而不是编个 0。
 #define MAX_UTOOLS 6
-struct UseTool { String id, name; long long d, m; bool known; };
+struct UseTool {
+  String id, name;
+  long long d, m;
+  long long hourly[24], daily[31];
+  uint8_t hourlyCount, dailyCount;
+  bool known;
+};
 UseTool g_use[MAX_UTOOLS]; int g_useCount=0;
 long long g_dayTotal=0, g_monTotal=0;
 
 int findUse(const String& id){ for(int i=0;i<g_useCount;i++) if(g_use[i].id==id) return i; return -1; }
 int addUse(const String& id){
   if(g_useCount>=MAX_UTOOLS) return -1;
-  UseTool& u=g_use[g_useCount]; u.id=id; u.name=id; u.d=0; u.m=0; u.known=false; return g_useCount++;
+  UseTool& u=g_use[g_useCount]; u.id=id; u.name=id=="codex"?"ChatGPT":id; u.d=0; u.m=0;
+  u.hourlyCount=0; u.dailyCount=0; u.known=false;
+  for(int i=0;i<24;i++)u.hourly[i]=0;
+  for(int i=0;i<31;i++)u.daily[i]=0;
+  return g_useCount++;
 }
 
-// ===== 文本宽度（efontCN_16：ASCII 8px，CJK 16px）=====
-int textW(const String& s){ int w=0,i=0; while(i<(int)s.length()){ unsigned char c=s[i]; w+=(c<0x80)?8:16; i+=(c<0x80)?1:((c>>5)==0x6?2:((c>>4)==0xE?3:4)); } return w; }
-String clipW(const String& s,int px){ if(px<=0)return ""; int w=0,i=0; while(i<(int)s.length()){ unsigned char c=s[i]; int cw=(c<0x80)?8:16; int step=(c<0x80)?1:((c>>5)==0x6?2:((c>>4)==0xE?3:4)); if(w+cw>px)break; w+=cw; i+=step; } return s.substring(0,i); }
+// ===== 文本宽度（efontCN_16：ASCII 8/CJK 16；efontCN_12：ASCII 6/CJK 12）=====
+int textWWith(const String& s,int asciiW,int cjkW){ int w=0,i=0; while(i<(int)s.length()){ unsigned char c=s[i]; w+=(c<0x80)?asciiW:cjkW; i+=(c<0x80)?1:((c>>5)==0x6?2:((c>>4)==0xE?3:4)); } return w; }
+String clipWWith(const String& s,int px,int asciiW,int cjkW){ if(px<=0)return ""; int w=0,i=0; while(i<(int)s.length()){ unsigned char c=s[i]; int cw=(c<0x80)?asciiW:cjkW; int step=(c<0x80)?1:((c>>5)==0x6?2:((c>>4)==0xE?3:4)); if(w+cw>px)break; w+=cw; i+=step; } return s.substring(0,i); }
+int textW(const String& s){ return textWWith(s,8,16); }
+String clipW(const String& s,int px){ return clipWWith(s,px,8,16); }
+int textW12(const String& s){ return textWWith(s,6,12); }
+String clipW12(const String& s,int px){ return clipWWith(s,px,6,12); }
 
 // ===== 配额倒计时 =====
 // quota = "session|9:30pm" / "weekly|Monday 9am" / "quota|"，取 '|' 之后的恢复时刻。
@@ -288,7 +323,7 @@ String fmtWindowCountdown(long reset){
 bool quotaWindowVisible(double used,long reset){
   return used>=0 && !(reset>0 && clockReady() && reset<=(long)time(nullptr));
 }
-uint16_t quotaColor(int remain){ if(remain<=10)return C_RED; if(remain<=30)return C_YELLOW; return C_GREEN; }
+uint16_t quotaColor(int remain){ if(remain<15)return C_RED; if(remain<40)return C_YELLOW; return C_GREEN; }
 
 String blockedQuotaText(const QuotaTool& q,uint16_t& color,uint8_t& dot){
   String rs=quotaReset(q.blocked), at="";
@@ -312,40 +347,49 @@ String blockedQuotaText(const QuotaTool& q,uint16_t& color,uint8_t& dot){
   return at.length()?String("剩 ")+cd+" · "+at:String("剩 ")+cd;
 }
 
-bool g_collapsed=false;
 bool g_hasQuotaClock=false;
 bool g_hasRunning=false, g_blinkOn=true, g_showMonthTokens=false;
+enum ScreenPage : uint8_t { PAGE_QUOTA, PAGE_TASKS, PAGE_TOKEN, PAGE_COUNT };
+ScreenPage g_page=PAGE_QUOTA;
+bool g_screenSleeping=false;
+unsigned long g_k4HeldAt=0;
+bool g_k4LongHandled=false;
+
+String shortToolName(const String& id){
+  if(id=="claude_code")return "CC";
+  if(id=="codex")return "GPT";
+  if(id=="cursor")return "CUR";
+  String s=id; s.toUpperCase(); return clipW(s,24);
+}
+
+int g_runningTasks=0, g_taskCount=0;
+String g_idleDevices="";
 void buildItems(){
-  g_itemCount=0;
+  g_itemCount=0; g_runningTasks=0; g_taskCount=0; g_idleDevices="";
   for(int i=0;i<g_nodeCount;i++){
     Node& nd=g_nodes[i];
-    if(i>0) addItem(K_GAP,"","","",0,true);   // 设备之间留白，别糊成一坨
-    addItem(K_DEV, nd.name, "", "", 0, nd.online);
-    if(nd.net=="down") addItem(K_NET,"断网","","",C_RED,true,1);
-    else if(nd.net=="flaky") addItem(K_NET,"网络抖动","","",C_RED,true,1);
+    int taskCount=0;
     for(int t=0;t<nd.toolCount;t++){
       Tool& tl=nd.tools[t];
-      uint16_t acc=tl.accent;            // 该 AI 的品牌色，贯穿它名下的每一行
       bool blocked=tl.quota.length()>0;
-      int visibleTasks=0;
-      for(int k=0;k<tl.taskCount;k++) if(!blocked || tl.tasks[k].vs!="paused") visibleTasks++;
-      // blocked/paused 已统一提升到中区；设备内只留下同一工具仍在正常进行的任务。
-      if(blocked && visibleTasks==0) continue;
-      if(g_collapsed){
-        String cnt = visibleTasks>0 ? String(visibleTasks)+" 任务" : String("");
-        String ws=""; int bp=99; for(int k=0;k<tl.taskCount;k++){
-          if(blocked && tl.tasks[k].vs=="paused") continue;
-          int p=stPriority(tl.tasks[k].vs); if(p<bp){bp=p; ws=tl.tasks[k].vs;}
-        }
-        if(!ws.length()) ws="idle";
-        addItem(K_COMPACT, tl.name, cnt, "", statusColor(ws), true, statusDot(ws), acc);
-      } else {
-        addItem(K_TOOL, tl.name, "", "", acc, true, 0, acc);
-        if(tl.taskCount==0){ addItem(K_IDLE, "", "空闲", "", C_GREEN, true, 2, acc); }
-        else for(int k=0;k<tl.taskCount;k++){
-          Task& tk=tl.tasks[k]; if(blocked && tk.vs=="paused") continue;
-          addItem(K_TASK, tk.ws, tk.txt, fmtMeta(tk), statusColor(tk.vs), true, statusDot(tk.vs), acc);
-        }
+      for(int k=0;k<tl.taskCount;k++) if(!blocked || tl.tasks[k].vs!="paused")taskCount++;
+    }
+    if(taskCount==0 && nd.net=="ok" && nd.online){
+      if(g_idleDevices.length())g_idleDevices+=" · ";
+      g_idleDevices+=nd.name;
+      continue;
+    }
+    addItem(K_DEV,nd.name,String(taskCount)+" 个",nd.online?"":"离线",nd.online?C_GREEN:C_DIM2,nd.online,1);
+    if(nd.net=="down")addItem(K_NET,"网络","断网","",C_RED,true,1);
+    else if(nd.net=="flaky")addItem(K_NET,"网络","网络抖动","",C_RED,true,1);
+    for(int t=0;t<nd.toolCount;t++){
+      Tool& tl=nd.tools[t];
+      bool blocked=tl.quota.length()>0;
+      for(int k=0;k<tl.taskCount;k++){
+        Task& tk=tl.tasks[k]; if(blocked && tk.vs=="paused")continue;
+        addItem(K_TASK,shortToolName(tl.id),tk.ws.length()?tk.ws:tl.name,fmtMeta(tk),statusColor(tk.vs),true,statusDot(tk.vs),tl.accent);
+        g_taskCount++;
+        if(tk.vs=="running")g_runningTasks++;
       }
     }
   }
@@ -353,290 +397,661 @@ void buildItems(){
   for(int i=0;i<g_itemCount;i++) if(g_items[i].dot==3){ g_hasRunning=true; break; }
 }
 
-// ===== 布局：上任务 / 中配额剩余 / 下 token 用量 =====
-const int HEAD_H=34, LINE_H=22, GAP_H=12;
-const int BODY_TOP=HEAD_H;
-const int TOK_ROW_H=20, TOK_MAX_ROWS=3;
-const int QUOTA_TITLE_H=22, QUOTA_ROW_H=18, QUOTA_GROUP_GAP=4;
-const unsigned long AUTO_PAGE_MS=3000, MANUAL_HOLD_MS=6000;
+// ===== 布局：常驻总览 + 三页详情 =====
+const int HEAD_H=34; // 仅供启动/诊断页使用
+const int SAFE=4, SUMMARY_TOP=4, SUMMARY_H=154;
+const int DETAIL_TOP=162, DETAIL_BOTTOM=462;
+const int FOOT_TOP=464, FOOT_H=16;
+const int DETAIL_CONTENT_TOP=198, DETAIL_CONTENT_BOTTOM=458;
+const int QUOTA_CARD_H=80, QUOTA_CARD_GAP=8;
+const int TASK_ROW_H=26, TASK_ROWS_PER_PAGE=9, MAX_TASK_PAGES=20;
+static_assert(SUMMARY_TOP+SUMMARY_H<=DETAIL_TOP,"summary/detail overlap");
+static_assert(DETAIL_CONTENT_TOP+3*QUOTA_CARD_H+2*QUOTA_CARD_GAP<=DETAIL_CONTENT_BOTTOM,"quota cards overflow");
+static_assert(DETAIL_CONTENT_TOP+TASK_ROW_H*TASK_ROWS_PER_PAGE<=438,"task rows overflow");
+static_assert(DETAIL_BOTTOM<FOOT_TOP,"detail/footer overlap");
+int g_taskPage=0, g_taskPageCount=1, g_taskPageStart[MAX_TASK_PAGES]={0};
 const unsigned long RUN_BLINK_MS=1000, WIFI_RETRY_MS=5000;
+const unsigned long SCREEN_HOLD_MS=1200;
 const int FETCH_FAIL_GRACE=3;  // 约 9 秒：短暂网络抖动只保留旧画面，不误报整屏断线
+const int TRANSPORT_FAIL_RESET=4; // Wi-Fi 仍在线但 DNS/TLS/HTTP 传输连续失败时也要真正恢复网络栈
+const unsigned long RADIO_RECOVERY_COOLDOWN_MS=30000, FETCH_HARD_TIMEOUT_MS=15000, MANUAL_RESTART_DELAY_MS=180;
+const unsigned long FETCH_BODY_RETRY_DELAY_MS=150;
+// HTTPClient 自己使用 -1、-2… 作为传输错误。内部错误必须放到独立区间，尤其不能再把
+// HTTPClient 的 -2（发送请求头失败）误判成“数据异常”。
+const int FETCH_ERR_PARSE=-1001, FETCH_ERR_CONFIG=-1002, FETCH_ERR_WIFI=-1003;
+const int FETCH_ERR_MUTEX=-1004, FETCH_ERR_TASK=-1005;
+const int FETCH_ERR_EMPTY=-1006, FETCH_ERR_TRUNCATED=-1007, FETCH_ERR_NOT_JSON=-1008;
 
-// 按【本月】用量出行：这个月用过的 AI 都显示，哪怕今天没碰（否则今天没用的那家整月用量就看不见了）。
-// 报不出 token 的 AI（本月也没数）不占行。
-int tokRows(){ int n=0; for(int i=0;i<g_useCount && n<TOK_MAX_ROWS;i++) if(g_use[i].known && g_use[i].m>0) n++; return n; }
-// 面板高度 = 分隔线 +「Token 用量」标题 + 今日/本月汇总 + 实际行数。
-int tokH(){ return 44 + tokRows()*TOK_ROW_H + 6; }
-int tokTop(){ return SCREEN_H - tokH(); }
-bool quotaHasSes(const QuotaTool& q){ return q.id=="claude_code" || quotaWindowVisible(q.sesUsed,q.sesReset); }
-bool quotaHasWeek(const QuotaTool& q){ return q.id=="claude_code" || q.id=="codex" || quotaWindowVisible(q.wkUsed,q.wkReset); }
-bool quotaHasMonth(const QuotaTool& q){ return q.id=="cursor" || quotaWindowVisible(q.monUsed,q.monReset); }
-int quotaMetricRows(const QuotaTool& q){
-  bool hs=quotaHasSes(q), hw=quotaHasWeek(q), hm=quotaHasMonth(q);
-  int n=(hs?1:0)+(hw?1:0)+(hm?1:0);
-  if(q.blocked.length() && !(q.blockedWeekly?hw:hs))n++;
-  return n;
-}
-int quotaRows(){
-  int n=0;
-  for(int i=0;i<g_quotaCount;i++){
-    int metrics=quotaMetricRows(g_quota[i]);
-    if(metrics>0)n+=1+metrics;  // 工具名独占一行，窗口指标从同一列开始
-  }
-  return n;
-}
-int quotaGroups(){
-  int n=0; for(int i=0;i<g_quotaCount;i++) if(quotaMetricRows(g_quota[i])>0)n++;
-  return n;
-}
-int quotaH(){
-  int gaps=max(0,quotaGroups()-1)*QUOTA_GROUP_GAP;
-  int h=QUOTA_TITLE_H+quotaRows()*QUOTA_ROW_H+gaps, maxH=tokTop()-BODY_TOP;
-  return h<maxH?h:maxH;  // 极端数据量下守住中/下区边界；正常 Claude+Codex 可完整显示
-}
-int quotaTop(){ return tokTop() - quotaH(); }
-int bodyH(){ int h=quotaTop()-BODY_TOP; return h>0?h:0; }
-
-int rowH(uint8_t kind){ return kind==K_GAP?GAP_H:LINE_H; }
-int g_scroll=0;
+bool isChatGPT(const QuotaTool& q){ String id=q.id, name=q.name; id.toLowerCase(); name.toLowerCase(); return id.indexOf("chatgpt")>=0 || name.indexOf("chatgpt")>=0; }
+bool quotaSupportsSession(const QuotaTool& q){ return SHOW_CHATGPT_5H || !isChatGPT(q); } // 暂无 5h 配额；以后只需打开开关
 String lastBodySig="", lastQuotaSig="", lastTokenSig="", lastScreen="", g_syncState="";
-int lastQuotaRows=-1, lastTokenRows=-1, lastNodeCount=-1, g_fetchFailures=0;
-bool g_hasSnapshot=false;
-unsigned long lastPageSwitch=0, lastManualPage=0, lastWifiRetry=0;
+int lastNodeCount=-1, g_fetchFailures=0;
+unsigned long lastWifiRetry=0;
 SemaphoreHandle_t g_fetchMutex=nullptr;
 String g_pendingPayload="";
 int g_pendingHttpCode=0;
 bool g_pendingFetchOk=false, g_pendingFetchReady=false, g_fetchBusy=false;
+bool g_transportRecoveryPending=false, g_manualRestartPending=false;
+uint8_t g_wifiReconnectAttempts=0, g_transportFailures=0;
+unsigned long g_fetchStartedAt=0, g_lastRadioRestart=0, g_manualRestartAt=0;
+FailureKind g_lastFailureKind=FAIL_NONE;
+uint8_t g_failureKindStreak=0;
+uint32_t g_fetchSequence=0, g_lastFetchElapsedMs=0, g_lastPayloadBytes=0;
+int g_lastHttpExpectedBytes=-1;
+String g_lastParseError="", g_lastParseCode="";
+String g_lastHttpContentType="", g_lastHttpContentEncoding="", g_lastHttpTransferEncoding="";
 
-// 最大滚动位置 = 从末尾往回塞、刚好还能装满一屏的那个起始项
-int maxScroll(){ int H=bodyH(); int used=0,i=g_itemCount-1; for(; i>=0; i--){ int h=rowH(g_items[i].kind); if(used+h>H) break; used+=h; } int m=i+1; return m<0?0:m; }
-int nextPageStart(int start){
-  int H=bodyH(), used=0, i=start;
-  for(;i<g_itemCount;i++){ int h=rowH(g_items[i].kind); if(used+h>H)break; used+=h; }
-  if(i>=g_itemCount)return 0;
-  return i==start ? min(start+1,g_itemCount-1) : i;
+int primaryStableIndex(const String& id){
+  if(id=="claude_code")return 0;
+  if(id=="codex")return 1;
+  if(id=="cursor")return 2;
+  return -1;
 }
 
-// 状态点：实心 = 需要注意，空心环 = 安静，闪烁空心环 = 正在运行
-void marker(int cx,int cy,uint16_t col,uint8_t d){
-  if(d==1) lcd.fillCircle(cx,cy,4,col);
+void stabilizePrimaryQuota(QuotaTool& q){
+  int idx=primaryStableIndex(q.id); if(idx<0)return;
+  double* used=q.id=="claude_code"?&q.sesUsed:(q.id=="codex"?&q.wkUsed:&q.monUsed);
+  long* reset=q.id=="claude_code"?&q.sesReset:(q.id=="codex"?&q.wkReset:&q.monReset);
+  long long* tok=q.id=="claude_code"?&q.sesTok:(q.id=="codex"?&q.wkTok:&q.monTok);
+  QuotaStable& s=g_primaryStable[idx];
+  if(*used<0){
+    if(!s.valid)return;
+    if(s.missingCount<255)s.missingCount++;
+    if(s.missingCount<=4){
+      *used=s.used; *reset=s.reset; *tok=s.tok;
+      if(*reset>0)g_hasQuotaClock=true;
+      if(s.missingCount==1)Serial.printf("[AISP][%lu][QUOTA_FILTER] fetch=%u tool=%s action=keep_missing stable_remaining=%d grace=%u\n",
+        millis(),g_fetchSequence,q.id.c_str(),quotaRemaining(s.used),s.missingCount);
+    } else {
+      Serial.printf("[AISP][%lu][QUOTA_FILTER] fetch=%u tool=%s action=expire_missing missing_count=%u\n",
+        millis(),g_fetchSequence,q.id.c_str(),s.missingCount);
+      s.valid=false; s.candidateCount=0;
+    }
+    return;
+  }
+
+  double rawUsed=*used; long rawReset=*reset; long long rawTok=*tok;
+  s.missingCount=0;
+  if(!s.valid){
+    s.valid=true; s.used=rawUsed; s.reset=rawReset; s.tok=rawTok; s.candidateCount=0;
+    Serial.printf("[AISP][%lu][QUOTA_FILTER] fetch=%u tool=%s action=init remaining=%d reset=%ld\n",
+      millis(),g_fetchSequence,q.id.c_str(),quotaRemaining(rawUsed),rawReset);
+    return;
+  }
+
+  bool sameWindow=rawReset==s.reset;
+  bool smallMove=sameWindow && fabs(rawUsed-s.used)<=3.0;
+  if(smallMove){
+    s.used=rawUsed; s.reset=rawReset; s.tok=rawTok; s.candidateCount=0;
+    return;
+  }
+
+  bool sameCandidate=s.candidateCount>0 && rawReset==s.candidateReset && fabs(rawUsed-s.candidateUsed)<=1.0;
+  if(sameCandidate){
+    if(s.candidateCount<255)s.candidateCount++;
+  } else {
+    s.candidateUsed=rawUsed; s.candidateReset=rawReset; s.candidateTok=rawTok; s.candidateCount=1;
+  }
+  if(s.candidateCount>=2){
+    Serial.printf("[AISP][%lu][QUOTA_FILTER] fetch=%u tool=%s action=accept_confirmed old_remaining=%d new_remaining=%d reset=%ld\n",
+      millis(),g_fetchSequence,q.id.c_str(),quotaRemaining(s.used),quotaRemaining(rawUsed),rawReset);
+    s.used=rawUsed; s.reset=rawReset; s.tok=rawTok; s.candidateCount=0;
+  } else {
+    Serial.printf("[AISP][%lu][QUOTA_FILTER] fetch=%u tool=%s action=hold_candidate stable_remaining=%d raw_remaining=%d reset=%ld\n",
+      millis(),g_fetchSequence,q.id.c_str(),quotaRemaining(s.used),quotaRemaining(rawUsed),rawReset);
+  }
+  *used=s.used; *reset=s.reset; *tok=s.tok;
+  if(*reset>0)g_hasQuotaClock=true;
+}
+
+FailureKind classifyFailure(int code){
+  if(code==401)return FAIL_AUTH;
+  if(code==FETCH_ERR_PARSE || code==FETCH_ERR_EMPTY || code==FETCH_ERR_TRUNCATED || code==FETCH_ERR_NOT_JSON)return FAIL_DATA;
+  if(code==FETCH_ERR_WIFI)return FAIL_WIFI;
+  if(code>0)return FAIL_HTTP;
+  if(code<0 && code>-1000)return FAIL_TRANSPORT; // HTTPClient 的原生负错误码
+  return FAIL_INTERNAL;
+}
+const char* failureKindName(FailureKind kind){
+  switch(kind){
+    case FAIL_AUTH:return "auth"; case FAIL_DATA:return "data"; case FAIL_HTTP:return "http";
+    case FAIL_TRANSPORT:return "transport"; case FAIL_WIFI:return "wifi";
+    case FAIL_INTERNAL:return "internal"; default:return "none";
+  }
+}
+
+uint32_t payloadHash(const String& payload){
+  uint32_t hash=2166136261UL;
+  for(size_t i=0;i<payload.length();i++){ hash^=(uint8_t)payload[i]; hash*=16777619UL; }
+  return hash;
+}
+void logErrorPayload(const char* stage,const String& detail,int httpCode,const String& payload){
+  uint32_t actualBytes=payload.length(), largestBlock=heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
+  bool lengthKnown=g_lastHttpExpectedBytes>=0;
+  bool lengthMatch=!lengthKnown || (uint32_t)g_lastHttpExpectedBytes==actualBytes;
+  Serial.printf("[AISP][%lu][ERROR_BEGIN] fetch=%u stage=%s http=%d detail=%s elapsed_ms=%u expected_bytes=%d actual_bytes=%u length_match=%d fnv1a=%08lx content_type=%s content_encoding=%s transfer_encoding=%s wifi=%d rssi=%d heap=%u min_heap=%u largest_block=%u\n",
+    millis(),g_fetchSequence,stage,httpCode,detail.c_str(),g_lastFetchElapsedMs,g_lastHttpExpectedBytes,actualBytes,lengthMatch?1:0,
+    (unsigned long)payloadHash(payload),g_lastHttpContentType.c_str(),g_lastHttpContentEncoding.c_str(),g_lastHttpTransferEncoding.c_str(),
+    (int)WiFi.status(),WiFi.status()==WL_CONNECTED?WiFi.RSSI():0,ESP.getFreeHeap(),ESP.getMinFreeHeap(),largestBlock);
+  Serial.printf("[AISP][%lu][ERROR_BODY_BEGIN] fetch=%u bytes=%u\n",millis(),g_fetchSequence,actualBytes);
+  if(actualBytes)Serial.write((const uint8_t*)payload.c_str(),actualBytes);
+  if(!actualBytes || payload[actualBytes-1]!='\n')Serial.println();
+  Serial.printf("[AISP][%lu][ERROR_BODY_END] fetch=%u bytes=%u\n",millis(),g_fetchSequence,actualBytes);
+  Serial.printf("[AISP][%lu][ERROR_END] fetch=%u stage=%s\n",millis(),g_fetchSequence,stage);
+}
+bool failParse(const char* code,const String& detail,const String& payload){
+  g_lastParseCode=code;
+  g_lastParseError=String(code)+":"+detail;
+  Serial.printf("[AISP][%lu][PARSE] fetch=%u code=%s detail=%s payload_bytes=%u heap=%u min_heap=%u largest_block=%u\n",
+    millis(),g_fetchSequence,code,detail.c_str(),payload.length(),ESP.getFreeHeap(),ESP.getMinFreeHeap(),
+    heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+  logErrorPayload("parse",g_lastParseError,200,payload);
+  return false;
+}
+
+int parseFailureFetchCode(){
+  if(g_lastParseCode=="B01")return FETCH_ERR_EMPTY;
+  if(g_lastParseCode=="B02")return FETCH_ERR_TRUNCATED;
+  if(g_lastParseCode=="B03")return FETCH_ERR_NOT_JSON;
+  return FETCH_ERR_PARSE;
+}
+
+bool isJsonWhitespace(char c){ return c==' ' || c=='\t' || c=='\r' || c=='\n'; }
+
+bool failResponseBody(int& resultCode,int errorCode,const char* parseCode,const String& detail,int httpStatus,const String& payload){
+  g_lastParseCode=parseCode;
+  g_lastParseError=String(parseCode)+":"+detail;
+  Serial.printf("[AISP][%lu][BODY] fetch=%u code=%s detail=%s http=%d payload_bytes=%u heap=%u min_heap=%u largest_block=%u\n",
+    millis(),g_fetchSequence,parseCode,detail.c_str(),httpStatus,payload.length(),ESP.getFreeHeap(),ESP.getMinFreeHeap(),
+    heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+  logErrorPayload("body",g_lastParseError,httpStatus,payload);
+  resultCode=errorCode;
+  return false;
+}
+
+bool validateResponseBody(int& resultCode,int httpStatus,const String& payload){
+  int first=0, last=(int)payload.length()-1;
+  while(first<(int)payload.length() && isJsonWhitespace(payload[first]))first++;
+  while(last>=first && isJsonWhitespace(payload[last]))last--;
+  if(first>(int)payload.length()-1)
+    return failResponseBody(resultCode,FETCH_ERR_EMPTY,"B01","empty_body",httpStatus,payload);
+  if(g_lastHttpExpectedBytes>=0 && (uint32_t)g_lastHttpExpectedBytes!=payload.length()){
+    String detail=String("length_mismatch expected=")+g_lastHttpExpectedBytes+" actual="+payload.length();
+    return failResponseBody(resultCode,FETCH_ERR_TRUNCATED,"B02",detail,httpStatus,payload);
+  }
+  if(payload[first]!='{' && payload[first]!='['){
+    String detail=String("non_json_prefix byte=")+(int)(uint8_t)payload[first];
+    return failResponseBody(resultCode,FETCH_ERR_NOT_JSON,"B03",detail,httpStatus,payload);
+  }
+  // /api/nodes/summary is always an object. A missing closing brace is an inexpensive truncation
+  // check that runs before ArduinoJson and lets the worker retry the HTTP request once.
+  if(payload[first]=='{' && payload[last]!='}'){
+    String detail=String("incomplete_json_suffix byte=")+(int)(uint8_t)payload[last];
+    return failResponseBody(resultCode,FETCH_ERR_TRUNCATED,"B02",detail,httpStatus,payload);
+  }
+  return true;
+}
+
+bool retryableResponseBodyError(int code){
+  return code==FETCH_ERR_EMPTY || code==FETCH_ERR_TRUNCATED || code==FETCH_ERR_NOT_JSON;
+}
+
+void useCjkFont(){
+#if USE_CJK_FONT
+  lcd.setFont(&fonts::efontCN_16);
+#else
+  lcd.setFont(&fonts::Font0);
+#endif
+  lcd.setTextSize(1);
+}
+void useSmallCjkFont(){
+#if USE_CJK_FONT
+  lcd.setFont(&fonts::efontCN_12);
+#else
+  lcd.setFont(&fonts::Font0);
+#endif
+  lcd.setTextSize(1);
+}
+void useTinyFont(){ lcd.setFont(&fonts::Font0); lcd.setTextSize(1); }
+void useNumberFont(){ lcd.setFont(&fonts::Font2); lcd.setTextSize(1); }
+
+// 状态点：实心 = 需要注意，空心环 = 安静，闪烁空心环 = 正在运行。
+void markerOn(int cx,int cy,uint16_t col,uint8_t d,uint16_t bg){
+  lcd.fillRect(cx-6,cy-6,13,13,bg);
+  if(d==1)lcd.fillCircle(cx,cy,4,col);
   else if(d==2){ lcd.drawCircle(cx,cy,5,col); lcd.drawCircle(cx,cy,4,col); }
   else if(d==3 && g_blinkOn){ lcd.drawCircle(cx,cy,5,col); lcd.drawCircle(cx,cy,4,col); }
 }
-// 工具左侧的品牌色轨：贯穿该 AI 名下每一行，一眼看出这几行属于谁
-void rail(int y,uint16_t acc){ if(acc) lcd.fillRect(3,y,3,LINE_H,acc); }
 
-String clockNow(){ if(!clockReady())return ""; time_t n=time(nullptr); struct tm lt; localtime_r(&n,&lt); char b[8]; snprintf(b,sizeof(b),"%02d:%02d",lt.tm_hour,lt.tm_min); return String(b); }
-
-void drawHeader(){
-  lcd.fillRect(0,0,SCREEN_W,HEAD_H,C_BG);
-  lcd.setTextColor(C_DIM2,C_BG); lcd.setCursor(8,9); lcd.print("AISTATUS+");
-  String meta;
-  if(g_syncState.length()) meta=g_syncState;
-  else {
-    meta=String(g_nodeCount)+" 台"; if(g_collapsed) meta+=" · 折叠";
-    String ck=clockNow(); if(ck.length()) meta+=" · "+ck;
-  }
-  lcd.setTextColor(g_syncState=="令牌错误"?C_RED:(g_syncState.length()?C_YELLOW:C_DIM2),C_BG);
-  lcd.setCursor(SCREEN_W-8-textW(meta),9); lcd.print(meta);
-  lcd.drawFastHLine(0,HEAD_H-1,SCREEN_W,C_HAIR);
+bool primaryQuota(const QuotaTool& q,double& used,long& reset,long long& tok,String& window){
+  if(q.id=="claude_code"){ used=q.sesUsed; reset=q.sesReset; tok=q.sesTok; window="5h"; }
+  else if(q.id=="codex"){ used=q.wkUsed; reset=q.wkReset; tok=q.wkTok; window="周"; }
+  else if(q.id=="cursor"){ used=q.monUsed; reset=q.monReset; tok=q.monTok; window="月"; }
+  else if(q.sesUsed>=0){ used=q.sesUsed; reset=q.sesReset; tok=q.sesTok; window="5h"; }
+  else if(q.wkUsed>=0){ used=q.wkUsed; reset=q.wkReset; tok=q.wkTok; window="周"; }
+  else { used=q.monUsed; reset=q.monReset; tok=q.monTok; window="月"; }
+  return used>=0;
 }
 
-void drawRow(const Item& it,int y){
-  switch(it.kind){
-    case K_GAP: break;   // 纯留白
-    // 设备组头：淡底分组 + 设备名。在线不画点（没消息就是好消息），只在离线时说一声。
-    case K_DEV:{ lcd.fillRect(0,y,SCREEN_W,LINE_H,C_DEVBG);
-      lcd.setTextColor(C_FG,C_DEVBG); lcd.setCursor(10,y+3); lcd.print(clipW(it.a,SCREEN_W-70));
-      if(!it.online){ lcd.setTextColor(C_DIM2,C_DEVBG); lcd.setCursor(SCREEN_W-8-textW("离线"),y+3); lcd.print("离线"); } break; }
-    case K_NET:{ marker(30,y+11,it.color,it.dot); lcd.setTextColor(C_DIM,C_BG); lcd.setCursor(44,y+3); lcd.print(it.a); break; }
-    case K_COMPACT:{ rail(y,it.accent); marker(22,y+11,it.color,it.dot); lcd.setTextColor(C_FG,C_BG); lcd.setCursor(34,y+3); lcd.print(clipW(it.a,190));
-      lcd.setTextColor(C_DIM2,C_BG); lcd.setCursor(SCREEN_W-8-textW(it.b),y+3); lcd.print(it.b); break; }
-    // 工具名：品牌色轨 + 主文字色标题（靠色轨与缩进分组，不用底色也不用下划线）
-    case K_TOOL:{ rail(y,it.accent); lcd.setTextColor(C_FG,C_BG); lcd.setCursor(14,y+3); lcd.print(clipW(it.a,SCREEN_W-24)); break; }
-    // 任务行：状态点 · workspace(暗) · 活动文本(亮) · 用时/tokens(暗，右对齐)
-    case K_TASK:{ rail(y,it.accent); marker(34,y+11,it.color,it.dot);
-      int x=46; String ws=clipW(it.a,88);
-      if(ws.length()){ lcd.setTextColor(C_DIM2,C_BG); lcd.setCursor(x,y+3); lcd.print(ws); x+=textW(ws)+6; }
-      int metaX=SCREEN_W; if(it.c.length()){ metaX=SCREEN_W-8-textW(it.c); lcd.setTextColor(C_DIM2,C_BG); lcd.setCursor(metaX,y+3); lcd.print(it.c); }
-      lcd.setTextColor(C_DIM,C_BG); lcd.setCursor(x,y+3); lcd.print(clipW(it.b,metaX-6-x)); break; }
-    case K_IDLE:{ rail(y,it.accent); marker(34,y+11,C_GREEN,2); lcd.setTextColor(C_DIM2,C_BG); lcd.setCursor(46,y+3); lcd.print(it.b); break; }
+void drawArcStroke(int cx,int cy,int radius,float startDeg,float endDeg,uint16_t color){
+  const float k=0.01745329252f;
+  for(int rr=radius-2;rr<=radius+2;rr++){
+    int px=cx+(int)roundf(cosf(startDeg*k)*rr), py=cy+(int)roundf(sinf(startDeg*k)*rr);
+    for(float a=startDeg+3;a<=endDeg+0.1f;a+=3){
+      int x=cx+(int)roundf(cosf(a*k)*rr), y=cy+(int)roundf(sinf(a*k)*rr);
+      lcd.drawLine(px,py,x,y,color); px=x; py=y;
+    }
   }
 }
-void drawBody(){
-  int top=quotaTop();
-  lcd.fillRect(0,BODY_TOP,SCREEN_W,top-BODY_TOP,C_BG);
-  if(g_itemCount==0){ lcd.setTextColor(C_DIM,C_BG); lcd.setCursor(20,BODY_TOP+60); lcd.print("还没有电脑上报"); return; }
-  int y=BODY_TOP;
-  for(int i=g_scroll;i<g_itemCount;i++){ int h=rowH(g_items[i].kind); if(y+h>top) break; drawRow(g_items[i],y); y+=h; }
+
+void drawSummaryGauge(int cx,const QuotaTool& q){
+  double used=-1; long reset=0; long long tok=0; String window;
+  bool known=primaryQuota(q,used,reset,tok,window);
+  int remain=known?quotaRemaining(used):-1;
+  uint16_t col=known?quotaColor(remain):C_MUTED;
+  const float start=205.0f, span=130.0f, k=0.01745329252f;
+  for(int i=0;i<=13;i++){
+    float a=(start+i*10.0f)*k;
+    lcd.fillCircle(cx+(int)roundf(cosf(a)*35),59+(int)roundf(sinf(a)*35),1,C_HAIR);
+  }
+  drawArcStroke(cx,59,28,start,start+span,C_TRACK);
+  if(known && remain>0){
+    float end=start+span*remain/100.0f;
+    drawArcStroke(cx,59,28,start,end,col);
+    float a=end*k;
+    lcd.fillCircle(cx+(int)roundf(cosf(a)*28),59+(int)roundf(sinf(a)*28),3,col);
+  }
+  String pct=known?String(remain):String("--");
+  useNumberFont(); lcd.setTextColor(col,C_PANEL);
+  int tw=lcd.textWidth(pct); lcd.setCursor(cx-tw/2,48); lcd.print(pct);
+  if(known){ useSmallCjkFont(); lcd.setTextColor(col,C_PANEL); lcd.setCursor(cx+tw/2+1,55); lcd.print("%"); }
+  useSmallCjkFont();
+  String tag=shortToolName(q.id)+" "+window;
+  lcd.setTextColor(q.accent,C_PANEL); lcd.setCursor(cx-textW12(tag)/2,89); lcd.print(tag);
 }
 
-// 只重画当前页的运行圆环，不清整屏。亮 1 秒、暗 1 秒，严格使用相同的时间间隔。
+void drawSummaryStatus(){
+  lcd.fillRect(184,8,120,18,C_PANEL);
+  if(g_syncState.length()){
+    String sync=clipW12(g_syncState,112);
+    useSmallCjkFont();
+    lcd.setTextColor(g_syncState=="令牌错误"?C_RED:C_YELLOW,C_PANEL);
+    lcd.setCursor(304-textW12(sync),10); lcd.print(sync);
+  }
+}
+
+void drawSummaryQuota(){
+  lcd.fillRect(12,28,296,77,C_PANEL);
+  for(int i=0;i<3 && i<g_quotaCount;i++)drawSummaryGauge(61+i*99,g_quota[i]);
+}
+
+void drawSummaryTasks(){
+  lcd.fillRect(16,108,116,46,C_PANEL);
+  useSmallCjkFont(); lcd.setTextColor(C_DIM2,C_PANEL); lcd.setCursor(20,111); lcd.print("任务");
+  markerOn(31,140,C_GREEN,2,C_PANEL);
+  useNumberFont(); String tasks=String(g_runningTasks); lcd.setTextColor(C_FG,C_PANEL); lcd.setCursor(48,130); lcd.print(tasks);
+  int tasksW=lcd.textWidth(tasks);
+  useSmallCjkFont(); String devices=String(g_nodeCount)+" 台";
+  lcd.setTextColor(C_DIM2,C_PANEL); lcd.setCursor(48+tasksW+7,135); lcd.print(devices);
+}
+
+void drawSummaryTokens(){
+  lcd.fillRect(138,108,166,46,C_PANEL);
+  useSmallCjkFont(); lcd.setTextColor(C_DIM2,C_PANEL); lcd.setCursor(145,111); lcd.print("TOKEN");
+  String day=g_dayTotal>0?fmtTokens(g_dayTotal):String("-");
+  String mon=g_monTotal>0?fmtTokens(g_monTotal):String("-");
+  useNumberFont(); lcd.setTextColor(C_FG,C_PANEL); lcd.setCursor(145,129); lcd.print(day);
+  lcd.setCursor(230,129); lcd.print(mon);
+  useSmallCjkFont(); lcd.setTextColor(C_DIM2,C_PANEL); lcd.setCursor(145,144); lcd.print("今日");
+  lcd.setCursor(230,144); lcd.print("本月");
+}
+
+void drawSummary(){
+  lcd.fillRoundRect(SAFE,SUMMARY_TOP,SCREEN_W-SAFE*2,SUMMARY_H,5,C_PANEL);
+  useSmallCjkFont(); lcd.setTextColor(C_DIM2,C_PANEL); lcd.setCursor(20,10); lcd.print("配额");
+  drawSummaryStatus();
+  drawSummaryQuota();
+  lcd.drawFastHLine(16,105,288,C_HAIR);
+  drawSummaryTasks();
+  drawSummaryTokens();
+  useCjkFont();
+}
+
+void drawDetailBase(const String& title){
+  lcd.fillRoundRect(SAFE,DETAIL_TOP,SCREEN_W-SAFE*2,DETAIL_BOTTOM-DETAIL_TOP,5,C_PANEL);
+  useSmallCjkFont(); lcd.setTextColor(C_DIM,C_PANEL); lcd.setCursor(14,171); lcd.print(title);
+  for(int i=0;i<3;i++)lcd.fillCircle(285+i*10,178,3,i==(int)g_page?C_DIM:C_HAIR);
+  lcd.drawFastHLine(12,190,296,C_HAIR);
+}
+
+String fmtResetMoment(long reset){
+  if(reset<=0 || !clockReady())return "-";
+  time_t tt=(time_t)reset, now=time(nullptr); struct tm a,b; localtime_r(&tt,&a); localtime_r(&now,&b);
+  char out[16];
+  if(a.tm_year==b.tm_year && a.tm_yday==b.tm_yday)snprintf(out,sizeof(out),"%02d:%02d",a.tm_hour,a.tm_min);
+  else snprintf(out,sizeof(out),"%d/%d %02d:%02d",a.tm_mon+1,a.tm_mday,a.tm_hour,a.tm_min);
+  return String(out);
+}
+
+String fmtRemainOnly(long reset){
+  long rem=epochRemainMin(reset); if(rem<0)return "-"; if(rem==0)return "已恢复";
+  char out[16];
+  if(rem>=1440)snprintf(out,sizeof(out),"%ldd%02ldh",rem/1440,(rem%1440)/60);
+  else if(rem>=60)snprintf(out,sizeof(out),"%ldh%02ldm",rem/60,rem%60);
+  else snprintf(out,sizeof(out),"%ldm",rem);
+  return String(out);
+}
+
+String fmtQuotaRate(long long tok,long reset,const String& window){
+  if(tok<=0 || reset<=0 || !clockReady())return "-";
+  long duration=window=="5h"?5*3600L:(window=="周"?7*86400L:31*86400L);
+  long remain=max(0L,reset-(long)time(nullptr)), elapsed=duration-remain;
+  if(elapsed<=0)return "-";
+  double rate;
+  String suffix;
+  if(window=="5h"){ rate=tok/(elapsed/3600.0); suffix="/h"; }
+  else { rate=tok/(elapsed/86400.0); suffix="/日"; }
+  return fmtTokens((long long)rate)+suffix;
+}
+
+void drawQuotaCard(const QuotaTool& q,int y){
+  const int x=12,w=296,h=QUOTA_CARD_H;
+  lcd.fillRoundRect(x,y,w,h,4,C_CARD); lcd.drawRoundRect(x,y,w,h,4,C_HAIR);
+  lcd.fillRoundRect(x+8,y+14,3,30,2,q.accent);
+  double used=-1; long reset=0; long long tok=0; String window;
+  bool known=primaryQuota(q,used,reset,tok,window);
+  int remain=known?quotaRemaining(used):-1; uint16_t col=known?quotaColor(remain):C_MUTED;
+  useCjkFont(); String shownName=clipW(q.name,132);
+  lcd.setTextColor(C_FG,C_CARD); lcd.setCursor(x+18,y+7); lcd.print(shownName);
+  useSmallCjkFont(); lcd.setTextColor(C_DIM2,C_CARD); lcd.setCursor(x+18+textW(shownName)+12,y+10); lcd.print(window);
+  String pct=known?String(remain)+"%":String("--");
+  useNumberFont(); lcd.setTextColor(col,C_CARD); lcd.setCursor(x+w-10-lcd.textWidth(pct),y+7); lcd.print(pct);
+  const int bx=x+18,by=y+35,bw=w-36;
+  lcd.fillRoundRect(bx,by,bw,6,3,C_TRACK);
+  if(known && remain>0){ int fill=max(2,(bw*remain)/100); lcd.fillRoundRect(bx,by,fill,6,3,col); }
+  useSmallCjkFont();
+  String resetLine=known?String("重置 ")+fmtResetMoment(reset)+" · "+fmtRemainOnly(reset):String("暂无配额数据");
+  lcd.setTextColor(C_DIM2,C_CARD); lcd.setCursor(bx,y+47); lcd.print(clipW12(resetLine,bw));
+  String usage=known?String("已用 ")+(tok>0?fmtTokens(tok):String("-"))+" · "+fmtQuotaRate(tok,reset,window):String("");
+  String extra;
+  uint16_t extraColor=C_DIM2;
+  bool blockedForWindow=q.blocked.length() && ((window=="周" && q.blockedWeekly) || (window=="5h" && !q.blockedWeekly));
+  if(blockedForWindow){
+    uint16_t blockedColor; uint8_t blockedDot;
+    extra="限额 · "+blockedQuotaText(q,blockedColor,blockedDot);
+    extraColor=blockedColor;
+  } else {
+    if(q.promotionalCredit.length())extra="余额 "+q.promotionalCredit;
+    if(q.resetCredits>=0){ if(extra.length())extra+=" · "; extra+="重置卡 "+String(q.resetCredits); }
+  }
+  String bottom=usage;
+  if(extra.length()){ if(bottom.length())bottom+=" · "; bottom+=extra; }
+  if(bottom.length()){
+    lcd.setTextColor(extra.length()?extraColor:C_DIM2,C_CARD);
+    lcd.setCursor(bx,y+63); lcd.print(clipW12(bottom,bw));
+  }
+  useCjkFont();
+}
+
+void drawQuotaContent(){
+  for(int i=0;i<3 && i<g_quotaCount;i++)drawQuotaCard(g_quota[i],DETAIL_CONTENT_TOP+i*(QUOTA_CARD_H+QUOTA_CARD_GAP));
+}
+
+void drawQuotaPage(){
+  drawDetailBase("配额剩余 · 全部窗口");
+  drawQuotaContent();
+}
+
+void rebuildTaskPages(){
+  g_taskPageCount=1; g_taskPageStart[0]=0;
+  int start=0;
+  while(start<g_itemCount && g_taskPageCount<MAX_TASK_PAGES){
+    int capacity=TASK_ROWS_PER_PAGE;
+    if(start>0 && g_items[start].kind!=K_DEV)capacity--;
+    int next=min(g_itemCount,start+capacity);
+    if(next>=g_itemCount)break;
+    start=next; g_taskPageStart[g_taskPageCount++]=start;
+  }
+  if(g_taskPage>=g_taskPageCount)g_taskPage=0;
+}
+
+int taskOwnerIndex(int itemIndex){
+  for(int i=itemIndex;i>=0;i--)if(g_items[i].kind==K_DEV)return i;
+  return -1;
+}
+
+void drawTaskDevice(const Item& it,int y,bool continued){
+  markerOn(20,y+13,it.color,it.dot,C_PANEL);
+  useCjkFont(); String name=clipW(it.a,178);
+  lcd.setTextColor(C_FG,C_PANEL); lcd.setCursor(32,y+5); lcd.print(name);
+  if(continued){ useSmallCjkFont(); lcd.setTextColor(C_DIM2,C_PANEL); lcd.setCursor(32+textW(name)+6,y+7); lcd.print("续"); }
+  useSmallCjkFont(); lcd.setTextColor(C_DIM2,C_PANEL); lcd.setCursor(304-textW12(it.b),y+7); lcd.print(it.b);
+}
+
+void drawTaskItem(const Item& it,int y){
+  if(it.kind==K_DEV){ drawTaskDevice(it,y,false); return; }
+  if(it.kind==K_NET){
+    markerOn(48,y+13,it.color,it.dot,C_PANEL);
+    useSmallCjkFont(); lcd.setTextColor(C_RED,C_PANEL); lcd.setCursor(62,y+7); lcd.print(it.b); return;
+  }
+  lcd.fillRoundRect(24,y+5,3,16,2,it.accent);
+  markerOn(36,y+13,it.color,it.dot,C_PANEL);
+  useSmallCjkFont(); lcd.setTextColor(it.accent,C_PANEL); lcd.setCursor(47,y+7); lcd.print(it.a);
+  String meta=it.c; int metaX=304-textW12(meta);
+  lcd.setTextColor(C_DIM2,C_PANEL); lcd.setCursor(metaX,y+7); lcd.print(meta);
+  lcd.setTextColor(C_DIM,C_PANEL); lcd.setCursor(82,y+7); lcd.print(clipW12(it.b,metaX-88));
+}
+
+void clearDetailContent(){
+  lcd.fillRect(8,DETAIL_CONTENT_TOP-4,304,DETAIL_CONTENT_BOTTOM-(DETAIL_CONTENT_TOP-4),C_PANEL);
+}
+
+void drawTaskContent(){
+  clearDetailContent();
+  if(g_itemCount==0){
+    useCjkFont(); lcd.setTextColor(C_DIM2,C_PANEL); lcd.setCursor(92,298); lcd.print("当前没有运行任务");
+  } else {
+    int start=g_taskPageStart[g_taskPage], y=DETAIL_CONTENT_TOP, rows=0, i=start;
+    if(start>0 && g_items[start].kind!=K_DEV){
+      int owner=taskOwnerIndex(start); if(owner>=0){ drawTaskDevice(g_items[owner],y,true); y+=TASK_ROW_H; rows++; }
+    }
+    while(i<g_itemCount && rows<TASK_ROWS_PER_PAGE){ drawTaskItem(g_items[i],y); y+=TASK_ROW_H; rows++; i++; }
+  }
+  lcd.drawFastHLine(12,438,296,C_HAIR);
+  useSmallCjkFont(); String idle=g_idleDevices.length()?String("空闲 · ")+g_idleDevices:String("空闲 · -");
+  lcd.setTextColor(C_MUTED,C_PANEL); lcd.setCursor(12,443); lcd.print(clipW12(idle,178));
+  String page=String(g_taskPage+1)+" / "+String(g_taskPageCount);
+  if(g_taskPageCount>1)page+=" · K3 翻页";
+  lcd.setTextColor(C_DIM2,C_PANEL); lcd.setCursor(308-textW12(page),443); lcd.print(page);
+}
+
+void drawTaskPage(){
+  drawDetailBase("任务 · "+String(g_nodeCount)+" 台 · "+String(g_taskCount)+" 个");
+  drawTaskContent();
+}
+
+void drawTokenBars(const UseTool& u,int y){
+  const long long* values=g_showMonthTokens?u.daily:u.hourly;
+  int count=g_showMonthTokens?u.dailyCount:u.hourlyCount;
+  const int x=18,w=284,h=30,base=y+h;
+  lcd.drawFastHLine(x,base,w,C_TRACK);
+  if(count<=0){
+    for(int px=x;px<x+w;px+=8)lcd.drawFastHLine(px,base,4,C_HAIR);
+    useSmallCjkFont(); String none="无时序"; lcd.setTextColor(C_MUTED,C_PANEL); lcd.setCursor(x+(w-textW12(none))/2,y+9); lcd.print(none);
+    useCjkFont(); return;
+  }
+  long long peak=1; for(int i=0;i<count;i++)if(values[i]>peak)peak=values[i];
+  int gap=1,barW=max(2,(w-(count-1)*gap)/count);
+  int usedW=count*barW+(count-1)*gap, sx=x+(w-usedW)/2;
+  uint16_t acc=accentFor(u.id);
+  for(int i=0;i<count;i++){
+    int bh=values[i]>0?max(1,(int)(h*(double)values[i]/(double)peak)):1;
+    uint16_t c=i==count-1?acc:C_MUTED;
+    lcd.fillRect(sx+i*(barW+gap),base-bh,barW,bh,c);
+  }
+}
+
+void drawTokenContent(){
+  clearDetailContent();
+  String day=g_dayTotal>0?fmtTokens(g_dayTotal):String("-");
+  String mon=g_monTotal>0?fmtTokens(g_monTotal):String("-");
+  useCjkFont(); lcd.setTextColor(g_showMonthTokens?C_MUTED:C_DIM,C_PANEL); lcd.setCursor(14,199); lcd.print("今日 "+day);
+  lcd.setTextColor(g_showMonthTokens?C_FG:C_MUTED,C_PANEL); lcd.setCursor(174,199); lcd.print("本月 "+mon);
+  int row=0;
+  for(int i=0;i<g_useCount && row<3;i++){
+    UseTool& u=g_use[i]; if(!u.known && u.m<=0)continue;
+    int y=228+row*70; uint16_t acc=accentFor(u.id);
+    lcd.fillRoundRect(12,y+2,3,20,2,acc);
+    useCjkFont(); lcd.setTextColor(C_DIM,C_PANEL); lcd.setCursor(20,y+2); lcd.print(clipW(u.name,104));
+    String dv=u.d>0?fmtTokens(u.d):String("-");
+    String mv=u.m>0?fmtTokens(u.m):String("-");
+    lcd.setTextColor(g_showMonthTokens?C_MUTED:C_FG,C_PANEL); lcd.setCursor(214-textW(dv),y+2); lcd.print(dv);
+    lcd.setTextColor(g_showMonthTokens?C_FG:C_MUTED,C_PANEL); lcd.setCursor(304-textW(mv),y+2); lcd.print(mv);
+    drawTokenBars(u,y+28);
+    row++;
+  }
+  if(row==0){ useCjkFont(); lcd.setTextColor(C_DIM2,C_PANEL); lcd.setCursor(100,310); lcd.print("暂无 Token 数据"); }
+}
+
+void drawTokenPage(){
+  drawDetailBase(String("TOKEN · ")+(g_showMonthTokens?"本月":"今日")+" · 按 AI");
+  drawTokenContent();
+}
+
+void drawDetail(){
+  if(g_page==PAGE_QUOTA)drawQuotaPage();
+  else if(g_page==PAGE_TASKS)drawTaskPage();
+  else drawTokenPage();
+}
+
 void redrawRunningMarkers(){
-  if(!g_hasRunning || lastScreen!="VIEW")return;
-  int top=quotaTop(), y=BODY_TOP;
-  for(int i=g_scroll;i<g_itemCount;i++){
-    int h=rowH(g_items[i].kind); if(y+h>top)break;
-    if(g_items[i].dot==3 && (g_items[i].kind==K_TASK || g_items[i].kind==K_COMPACT)){
-      int cx=g_items[i].kind==K_TASK?34:22;
-      lcd.fillRect(cx-6,y+5,13,13,C_BG);
-      marker(cx,y+11,g_items[i].color,3);
-    }
-    y+=h;
+  if(!g_hasRunning || lastScreen!="VIEW" || g_page!=PAGE_TASKS || g_screenSleeping)return;
+  int start=g_taskPageStart[g_taskPage], y=DETAIL_CONTENT_TOP, rows=0, i=start;
+  if(start>0 && g_items[start].kind!=K_DEV){ y+=TASK_ROW_H; rows++; }
+  while(i<g_itemCount && rows<TASK_ROWS_PER_PAGE){
+    if(g_items[i].kind==K_TASK && g_items[i].dot==3)markerOn(36,y+13,g_items[i].color,3,C_PANEL);
+    y+=TASK_ROW_H; rows++; i++;
   }
 }
 
-// 与桌面端完整视图一样：工具名独占一行，下面每个窗口统一为 标签 · 剩余量条 · 剩余% · 倒计时 · 本期 token。
-// 最右的 token 是【本配额窗口期内】烧掉的量，与下半屏「本月」自然月台账口径不同。
-void drawQuotaName(const QuotaTool& q,int y){
-  lcd.fillRect(3,y,3,QUOTA_ROW_H,q.accent);
-  lcd.setTextColor(C_DIM,C_BG); lcd.setCursor(10,y+1); lcd.print(clipW(q.name,SCREEN_W-20));
-}
-
-void drawQuotaGauge(const QuotaTool& q,const char* label,double used,long reset,long long tok,int y){
-  int remain=quotaRemaining(used); uint16_t col=quotaColor(remain);
-  lcd.fillRect(3,y,3,QUOTA_ROW_H,q.accent);
-  lcd.setTextColor(C_DIM2,C_BG); lcd.setCursor(18,y+1); lcd.print(label);
-  const int bx=42,bw=46,by=y+6;
-  lcd.drawRect(bx,by,bw,6,C_HAIR);
-  int w=(bw-2)*remain/100; if(remain>0&&w<1)w=1; if(w>bw-2)w=bw-2;
-  if(w>0) lcd.fillRect(bx+1,by+1,w,4,col);
-  String pct=String(remain)+"%"; const int px=94;
-  lcd.setTextColor(col,C_BG); lcd.setCursor(px,y+1); lcd.print(pct);
-  int pctEnd=px+textW(pct);
-  // 右侧优先完整显示「倒计时 · 到期时刻」。窗口 token 只有空间足够时才跟在最右，不能挤掉时间。
-  String tk = tok>0 ? fmtTokens(tok) : String("-");
-  int tx=SCREEN_W-6-textW(tk);
-  String cd=fmtWindowCountdown(reset);
-  // 非当天的文本较长；必要时只收掉分隔点两侧空格，信息本身不截断。
-  if(textW(cd)>SCREEN_W-10-(pctEnd+4)) cd.replace(" · ","·");
-  int cx=cd.length()?tx-6-textW(cd):tx;
-  bool both=!cd.length() || cx>pctEnd+4;
-  if(both){ lcd.setTextColor(C_FG,C_BG); lcd.setCursor(tx,y+1); lcd.print(tk); }
-  if(cd.length()){
-    if(!both) cx=SCREEN_W-6-textW(cd);
-    if(cx<pctEnd+4) cx=pctEnd+4;
-    lcd.setTextColor(C_DIM2,C_BG); lcd.setCursor(cx,y+1); lcd.print(cd);
+void drawFooter(){
+  lcd.fillRect(0,FOOT_TOP,SCREEN_W,FOOT_H,C_BG); lcd.drawFastHLine(0,FOOT_TOP,SCREEN_W,C_HAIR);
+  String help;
+  if(lastScreen.startsWith("ERR:"))help="K3 RETRY  K4 HOLD";
+  else {
+    const char* action=g_page==PAGE_QUOTA?"REF":(g_page==PAGE_TASKS?"PAGE":"RANGE");
+    help=String("K1 <  K2 >  K3 ")+action+"  K4 HOLD";
   }
+  useTinyFont(); lcd.setTextColor(C_DIM2,C_BG); lcd.setCursor(4,FOOT_TOP+4); lcd.print(help);
+  String ver="AIS+ " AISTATUS_VERSION; lcd.setTextColor(C_MUTED,C_BG); lcd.setCursor(SCREEN_W-4-lcd.textWidth(ver),FOOT_TOP+4); lcd.print(ver);
+  useCjkFont();
 }
 
-void drawQuotaEmpty(const QuotaTool& q,const char* label,int y){
-  lcd.fillRect(3,y,3,QUOTA_ROW_H,q.accent);
-  lcd.setTextColor(C_DIM2,C_BG); lcd.setCursor(18,y+1); lcd.print(label);
-  String msg="暂无数据"; lcd.setCursor(SCREEN_W-6-textW(msg),y+1); lcd.print(msg);
+void drawAll(){
+  lcd.startWrite();
+  lcd.fillScreen(C_BG); lastScreen="VIEW"; drawSummary(); drawDetail(); drawFooter();
+  lcd.endWrite();
 }
-
-void drawQuotaBlocked(const QuotaTool& q,const char* label,int y){
-  const int msgLeft=64;
-  uint16_t col; uint8_t dot; String msg=clipW(blockedQuotaText(q,col,dot),SCREEN_W-6-msgLeft);
-  lcd.fillRect(3,y,3,QUOTA_ROW_H,q.accent);
-  lcd.setTextColor(C_DIM2,C_BG); lcd.setCursor(18,y+1); lcd.print(label);
-  marker(52,y+9,col,dot);
-  int msgX=SCREEN_W-6-textW(msg); if(msgX<msgLeft) msgX=msgLeft;
-  lcd.setTextColor(col,C_BG); lcd.setCursor(msgX,y+1); lcd.print(msg);
-}
-
-void drawQuotaPanel(){
-  int top=quotaTop(), bottom=tokTop();
-  lcd.fillRect(0,top,SCREEN_W,bottom-top,C_BG); lcd.drawFastHLine(0,top,SCREEN_W,C_HAIR);
-  lcd.setTextColor(C_DIM2,C_BG); lcd.setCursor(8,top+3); lcd.print(quotaRows()>0?"配额剩余":"配额剩余 -");
-  int y=top+QUOTA_TITLE_H;
-  bool firstGroup=true;
-  for(int i=0;i<g_quotaCount;i++){
-    QuotaTool& q=g_quota[i];
-    if(quotaMetricRows(q)<=0)continue;
-    if(!firstGroup){ if(y+QUOTA_GROUP_GAP>bottom)break; y+=QUOTA_GROUP_GAP; }
-    if(y+QUOTA_ROW_H>bottom)break;
-    drawQuotaName(q,y); y+=QUOTA_ROW_H; firstGroup=false;
-    bool blockedPlaced=false;
-    if(quotaHasSes(q) && y+QUOTA_ROW_H<=bottom){
-      if(q.blocked.length()&&!q.blockedWeekly){ drawQuotaBlocked(q,"5h",y); blockedPlaced=true; }
-      else if(quotaWindowVisible(q.sesUsed,q.sesReset)) drawQuotaGauge(q,"5h",q.sesUsed,q.sesReset,q.sesTok,y);
-      else drawQuotaEmpty(q,"5h",y);
-      y+=QUOTA_ROW_H;
-    }
-    if(quotaHasWeek(q) && y+QUOTA_ROW_H<=bottom){
-      if(q.blocked.length()&&q.blockedWeekly){ drawQuotaBlocked(q,"周",y); blockedPlaced=true; }
-      else if(quotaWindowVisible(q.wkUsed,q.wkReset)) drawQuotaGauge(q,"周",q.wkUsed,q.wkReset,q.wkTok,y);
-      else drawQuotaEmpty(q,"周",y);
-      y+=QUOTA_ROW_H;
-    }
-    if(quotaHasMonth(q) && y+QUOTA_ROW_H<=bottom){
-      if(quotaWindowVisible(q.monUsed,q.monReset)) drawQuotaGauge(q,"月",q.monUsed,q.monReset,q.monTok,y);
-      else drawQuotaEmpty(q,"月",y);
-      y+=QUOTA_ROW_H;
-    }
-    if(q.blocked.length()&&!blockedPlaced && y+QUOTA_ROW_H<=bottom){ drawQuotaBlocked(q,q.blockedWeekly?"周":"5h",y); y+=QUOTA_ROW_H; }
-  }
-}
-
-// ===== 下半屏：token 用量 =====
-// 最下面一条，不跟任务抢地方，高度按行数收缩。
-// 标题下方同时固定显示今日与本月总数；每个 AI 一行：名字 + 占比条 + 当前明细周期用量。
-// 工具明细由 K4 手动切换今日/本月。行数按【本月】固定，切换时中区和上区不会上下跳动；
-// 一个 AI 今天没碰，今日页显示 '-'，但仍保留它的整月工具行。
-// 占比条用该 AI 的品牌色（和上面的色轨呼应），不用状态色 —— 用量不是状态。
-void drawTokens(){
-  int top=tokTop();
-  lcd.fillRect(0,top,SCREEN_W,SCREEN_H-top,C_BG);
-  lcd.drawFastHLine(0,top,SCREEN_W,C_HAIR);
-
-  int y=top+3;
-  lcd.setTextColor(C_DIM2,C_BG); lcd.setCursor(8,y); lcd.print("Token 用量");
-  String detail = g_showMonthTokens ? String("本月明细") : String("今日明细");
-  lcd.setCursor(SCREEN_W-8-textW(detail),y); lcd.print(detail);
-  y=top+21;
-  long long total = g_showMonthTokens ? g_monTotal : g_dayTotal;
-  // 用 ASCII 的 '-' 而不是长破折号 —— efontCN_16 未必有 U+2014，缺字形会显示成方块
-  String dayText = g_dayTotal>0 ? fmtTokens(g_dayTotal) : String("-");
-  String monthText = g_monTotal>0 ? fmtTokens(g_monTotal) : String("-");
-  int x=8;
-  lcd.setTextColor(C_DIM2,C_BG); lcd.setCursor(x,y); lcd.print("今日"); x+=textW("今日")+4;
-  lcd.setTextColor(C_FG,C_BG); lcd.setCursor(x,y); lcd.print(dayText); x+=textW(dayText)+8;
-  lcd.setTextColor(C_DIM2,C_BG); lcd.setCursor(x,y); lcd.print("· 本月"); x+=textW("· 本月")+4;
-  lcd.setTextColor(C_FG,C_BG); lcd.setCursor(x,y); lcd.print(monthText);
-
-  const int BAR_X=136, BAR_W=92, BAR_H=5;
-  int r=0;
-  for(int i=0;i<g_useCount && r<TOK_MAX_ROWS;i++){
-    UseTool& u=g_use[i];
-    if(!u.known || u.m<=0) continue;    // 本月没用过 / 报不出数的，不占行
-    long long value = g_showMonthTokens ? u.m : u.d;
-    int ry=top+40+r*TOK_ROW_H;
-    uint16_t acc=accentFor(u.id);
-    lcd.fillRect(3,ry+3,3,TOK_ROW_H-6,acc);                   // 品牌色小标
-    lcd.setTextColor(C_DIM,C_BG); lcd.setCursor(12,ry+2); lcd.print(clipW(u.name,112));
-    int by=ry+7;
-    lcd.drawRect(BAR_X,by,BAR_W,BAR_H,C_HAIR);
-    if(total>0 && value>0){
-      int w=(int)((BAR_W-2)*(double)value/(double)total);
-      if(w<1)w=1;                       // 有用量就至少留一格，别让小户看着像 0
-      lcd.fillRect(BAR_X+1,by+1,w,BAR_H-2,acc);
-    }
-    String n=value>0 ? fmtTokens(value) : String("-");
-    lcd.setTextColor(C_FG,C_BG); lcd.setCursor(SCREEN_W-8-textW(n),ry+2); lcd.print(n);
-    r++;
-  }
-}
-void drawAll(){ lcd.fillScreen(C_BG); drawHeader(); drawBody(); drawQuotaPanel(); drawTokens(); lastScreen="VIEW"; }
 void drawMsg(const String& title,const String& msg,uint16_t col){ lcd.fillScreen(C_BG);
   lcd.setTextColor(C_DIM2,C_BG); lcd.setCursor(8,9); lcd.print("AISTATUS+"); lcd.drawFastHLine(0,HEAD_H-1,SCREEN_W,C_HAIR);
-  lcd.setTextColor(C_FG,C_BG); lcd.setCursor(12,120); lcd.print(title); lcd.setTextColor(col,C_BG); lcd.setCursor(12,144); lcd.print(clipW(msg,SCREEN_W-24)); }
+  lcd.setTextColor(C_FG,C_BG); lcd.setCursor(12,120); lcd.print(title); lcd.setTextColor(col,C_BG); lcd.setCursor(12,144); lcd.print(clipW(msg,SCREEN_W-24)); drawFooter(); }
+
+String failureTitle(FailureKind kind){
+  if(kind==FAIL_AUTH)return "令牌错误";
+  if(kind==FAIL_DATA)return "数据异常";
+  if(kind==FAIL_HTTP)return "中转异常";
+  if(kind==FAIL_TRANSPORT)return "传输异常";
+  if(kind==FAIL_WIFI)return "WiFi 异常";
+  return "固件异常";
+}
+
+void drawFailureScreen(FailureKind kind,int code,const String& detail){
+  String screenId="ERR:"+String((int)kind)+":"+String(code);
+  if(lastScreen==screenId)return;
+  lastScreen=screenId;
+  lcd.fillScreen(C_BG);
+  lcd.setTextColor(C_DIM2,C_BG); lcd.setCursor(8,9); lcd.print("AISTATUS+ v" AISTATUS_VERSION);
+  lcd.setTextColor(C_RED,C_BG); String state="错误详情"; lcd.setCursor(SCREEN_W-8-textW(state),9); lcd.print(state);
+  lcd.drawFastHLine(0,HEAD_H-1,SCREEN_W,C_HAIR);
+
+  int y=58;
+  lcd.setTextColor(C_RED,C_BG); lcd.setCursor(12,y); lcd.print(failureTitle(kind)); y+=34;
+  lcd.setTextColor(C_DIM2,C_BG); lcd.setCursor(12,y); lcd.print("类型");
+  lcd.setTextColor(C_FG,C_BG); lcd.setCursor(92,y); lcd.print(failureKindName(kind)); y+=26;
+  lcd.setTextColor(C_DIM2,C_BG); lcd.setCursor(12,y); lcd.print("错误码");
+  lcd.setTextColor(C_YELLOW,C_BG); lcd.setCursor(92,y); lcd.print(code); y+=26;
+  lcd.setTextColor(C_DIM2,C_BG); lcd.setCursor(12,y); lcd.print("详情");
+  lcd.setTextColor(C_FG,C_BG); lcd.setCursor(92,y); lcd.print(clipW(detail,SCREEN_W-104)); y+=26;
+  lcd.setTextColor(C_DIM2,C_BG); lcd.setCursor(12,y); lcd.print("连续失败");
+  lcd.setTextColor(C_FG,C_BG); lcd.setCursor(92,y); lcd.print(g_failureKindStreak); y+=26;
+  lcd.setTextColor(C_DIM2,C_BG); lcd.setCursor(12,y); lcd.print("请求序号");
+  lcd.setTextColor(C_FG,C_BG); lcd.setCursor(92,y); lcd.print(g_fetchSequence); y+=26;
+  lcd.setTextColor(C_DIM2,C_BG); lcd.setCursor(12,y); lcd.print("耗时 / 字节");
+  lcd.setTextColor(C_FG,C_BG); lcd.setCursor(112,y); lcd.print(String(g_lastFetchElapsedMs)+"ms / "+String(g_lastPayloadBytes)+"B"); y+=26;
+  lcd.setTextColor(C_DIM2,C_BG); lcd.setCursor(12,y); lcd.print("WiFi / RSSI");
+  lcd.setTextColor(C_FG,C_BG); lcd.setCursor(112,y);
+  lcd.print(String((int)WiFi.status())+" / "+String(WiFi.status()==WL_CONNECTED?WiFi.RSSI():0)+"dBm");
+
+  lcd.drawFastHLine(8,342,SCREEN_W-16,C_HAIR);
+  lcd.setTextColor(C_DIM2,C_BG); lcd.setCursor(12,360); lcd.print("完整日志: USB 串口 115200");
+  lcd.setCursor(12,386); lcd.print("成功后自动恢复原界面");
+  drawFooter();
+}
 
 // ===== WiFi + 对时 =====
 void connectWiFi(){
-  drawMsg("WiFi","Connecting...",C_YELLOW); WiFi.mode(WIFI_STA); WiFi.begin(WIFI_SSID,WIFI_PASS);
+  unsigned long started=millis();
+  Serial.printf("[AISP][%lu][WIFI] action=connect_start status=%d heap=%u\n",started,(int)WiFi.status(),ESP.getFreeHeap());
+  drawMsg("WiFi","Connecting...",C_YELLOW); WiFi.persistent(false); WiFi.mode(WIFI_STA); WiFi.setAutoReconnect(true); WiFi.begin(WIFI_SSID,WIFI_PASS);
   unsigned long s=millis(); while(WiFi.status()!=WL_CONNECTED && millis()-s<15000){ delay(400); Serial.print("."); } Serial.println();
   if(WiFi.status()==WL_CONNECTED){
+    g_wifiReconnectAttempts=0;
     configTzTime(TZ_INFO,"pool.ntp.org","ntp.aliyun.com","time.cloudflare.com");  // 配额倒计时要靠它
+    Serial.printf("[AISP][%lu][WIFI] action=connected elapsed_ms=%lu ip=%s rssi=%d heap=%u\n",millis(),millis()-started,WiFi.localIP().toString().c_str(),WiFi.RSSI(),ESP.getFreeHeap());
     drawMsg("WiFi OK",WiFi.localIP().toString(),C_GREEN); delay(600);
-  } else drawMsg("WiFi Fail","check SSID / password",C_RED);
+  } else {
+    g_wifiReconnectAttempts=0;
+    Serial.printf("[AISP][%lu][WIFI] action=connect_timeout elapsed_ms=%lu status=%d heap=%u\n",millis(),millis()-started,(int)WiFi.status(),ESP.getFreeHeap());
+    drawMsg("WiFi Fail","K3 retry · check SSID / password",C_RED);
+  }
+}
+
+// reconnect() 无法恢复某些无线栈卡死；完整关闭 STA 再 begin，但保留已编译的 SSID/密码。
+// 只在后台 HTTPS 已结束时由主循环调用，避免重置连接时与 WiFiClientSecure 争用。
+void restartWiFiRadio(){
+  Serial.printf("[AISP][%lu][RECOVERY] action=wifi_radio_restart transport_streak=%u wifi=%d rssi=%d heap=%u\n",millis(),g_transportFailures,(int)WiFi.status(),WiFi.status()==WL_CONNECTED?WiFi.RSSI():0,ESP.getFreeHeap());
+  g_transportRecoveryPending=false; g_wifiReconnectAttempts=0; g_transportFailures=0; g_fetchFailures=0;
+  g_lastFailureKind=FAIL_NONE; g_failureKindStreak=0;
+  g_syncState="重连中";
+  if(lastScreen=="VIEW"){ lcd.startWrite(); drawSummaryStatus(); lcd.endWrite(); }
+  else if(!lastScreen.startsWith("ERR:")) drawMsg("WiFi","正在重新连接",C_YELLOW);
+  WiFi.setAutoReconnect(false); WiFi.disconnect(true,false); delay(250);
+  WiFi.mode(WIFI_STA); WiFi.setAutoReconnect(true); WiFi.begin(WIFI_SSID,WIFI_PASS);
+  lastWifiRetry=millis(); g_lastRadioRestart=lastWifiRetry;
+}
+
+void retryWiFi(){
+  unsigned long now=millis(); if(now-lastWifiRetry<WIFI_RETRY_MS)return;
+  lastWifiRetry=now; g_wifiReconnectAttempts++;
+  if(g_wifiReconnectAttempts>3) restartWiFiRadio();
+  else {
+    Serial.printf("[AISP][%lu][WIFI] action=reconnect attempt=%u status=%d heap=%u\n",now,g_wifiReconnectAttempts,(int)WiFi.status(),ESP.getFreeHeap());
+    WiFi.reconnect();
+  }
+}
+
+void requestManualReconnect(){
+  if(g_manualRestartPending)return;
+  Serial.printf("[AISP][%lu][RECOVERY] action=manual_restart source=K3_retry wifi=%d heap=%u\n",millis(),(int)WiFi.status(),ESP.getFreeHeap());
+  g_manualRestartPending=true; g_manualRestartAt=millis(); g_syncState="重启联网";
+  if(lastScreen=="VIEW"){ lcd.startWrite(); drawSummaryStatus(); lcd.endWrite(); }
+  else drawMsg("WiFi","正在重启并重新联网",C_YELLOW);
 }
 
 // ===== 解析 /api/nodes/summary =====
 String knownToolName(const String& id){
   if(id=="claude_code")return "Claude Code";
-  if(id=="codex")return "Codex";
+  if(id=="codex")return "ChatGPT";
   if(id=="cursor")return "Cursor";
   return id;
 }
@@ -650,16 +1065,75 @@ void mergeQuotaJson(QuotaTool& q,JsonObject qu){
   mergeQuotaUsage(wk,wr,wt,q.wkUsed,q.wkReset,q.wkTok);
   mergeQuotaUsage(ses,sr,st,q.sesUsed,q.sesReset,q.sesTok);
   mergeQuotaUsage(mon,mr,mt,q.monUsed,q.monReset,q.monTok);
+  bool hasPromotionalCredit=!qu["promotional_credit"].isNull()||!qu["current_balance"].isNull();
+  bool hasResetCredits=!qu["reset_credits"].isNull();
+  long extrasAt=qu["extras_updated_at"]|0;
+  if((hasPromotionalCredit||hasResetCredits) && extrasAt>=q.extrasUpdatedAt){
+    q.extrasUpdatedAt=extrasAt;
+    if(hasPromotionalCredit){
+      q.promotionalCredit=!qu["promotional_credit"].isNull()
+        ? (const char*)(qu["promotional_credit"]|"")
+        : (const char*)(qu["current_balance"]|"");
+    }
+    if(hasResetCredits){
+      q.resetCredits=qu["reset_credits"]|0;
+      q.resetCreditsExpireAt=qu["reset_credits_expire_at"]|0;
+    }
+  }
   if(wr>0||sr>0||mr>0)g_hasQuotaClock=true;
 }
 
+void readTokenSeries(JsonVariant value,long long* target,int maxCount,uint8_t& count){
+  if(!value.is<JsonArray>())return;
+  count=0;
+  for(JsonVariant v : value.as<JsonArray>()){
+    if(count>=maxCount)break;
+    target[count++]=v.as<long long>();
+  }
+}
+
+void mergeOptionalTokenSeries(JsonObject root){
+  JsonObject token=root["token"].as<JsonObject>();
+  if(token.isNull())return;
+  for(JsonObject ai : token["byAI"].as<JsonArray>()){
+    String id=(const char*)(ai["ai"]|""); if(id=="cc")id="claude_code"; else if(id=="gpt")id="codex"; else if(id=="cur")id="cursor";
+    int ui=findUse(id); if(ui<0)ui=addUse(id); if(ui<0)continue;
+    readTokenSeries(ai["hourly"],g_use[ui].hourly,24,g_use[ui].hourlyCount);
+    readTokenSeries(ai["daily"],g_use[ui].daily,31,g_use[ui].dailyCount);
+  }
+  JsonObject series=token["series"].as<JsonObject>();
+  JsonObject hourly=series["hourly"].as<JsonObject>(), daily=series["daily"].as<JsonObject>();
+  for(int i=0;i<g_useCount;i++){
+    readTokenSeries(hourly[g_use[i].id.c_str()],g_use[i].hourly,24,g_use[i].hourlyCount);
+    readTokenSeries(daily[g_use[i].id.c_str()],g_use[i].daily,31,g_use[i].dailyCount);
+  }
+}
+
 bool parseNodes(const String& payload){
-  JsonDocument doc; if(deserializeJson(doc,payload)) return false;
-  if(!(doc["ok"]|false)) return false;
+  JsonDocument doc;
+  DeserializationError jsonError=deserializeJson(doc,payload);
+  if(jsonError){
+    String detail=String("deserialize code=")+(int)jsonError.code()+" message="+jsonError.c_str();
+    const char* code=(int)jsonError.code()==1?"B01":((int)jsonError.code()==2?"B02":"J01");
+    return failParse(code,detail,payload);
+  }
+  if(!doc.is<JsonObject>()){
+    String detail=String("root_not_object root_is_array=")+(doc.is<JsonArray>()?1:0);
+    return failParse("S01",detail,payload);
+  }
+  if(doc["ok"].isNull())return failParse("S02","missing_ok",payload);
+  if(!(doc["ok"]|false))return failParse("S03","ok_false",payload);
+  if(doc["nodes"].isNull())return failParse("S04","missing_nodes",payload);
+  if(!doc["nodes"].is<JsonArray>()){
+    String detail=String("nodes_not_array is_object=")+(doc["nodes"].is<JsonObject>()?1:0)
+      +" is_string="+(doc["nodes"].is<const char*>()?1:0);
+    return failParse("S05",detail,payload);
+  }
+  g_lastParseError=""; g_lastParseCode="";
   g_nodeCount=0; g_useCount=0; g_dayTotal=0; g_monTotal=0; g_quotaCount=0; g_hasQuotaClock=false;
   // 与桌面完整视图一致：三种常驻配额始终保留固定位置；缺数时诚实显示「暂无数据」。
   addQuota("claude_code","Claude Code",C_ACC_CLA);
-  addQuota("codex","Codex",C_ACC_COD);
+  addQuota("codex","ChatGPT",C_ACC_COD);
   addQuota("cursor","Cursor",C_ACC_CUR);
   for(JsonObject n : doc["nodes"].as<JsonArray>()){
     if(g_nodeCount>=MAX_NODES) break;
@@ -670,7 +1144,7 @@ bool parseNodes(const String& payload){
     for(JsonObject t : n["tools"].as<JsonArray>()){
       if(nd.toolCount>=MAX_TOOLS) break;
       Tool& tl=nd.tools[nd.toolCount]; tl.id=(const char*)(t["tool_id"]|""); tl.name=(const char*)(t["tool_name"]|"tool"); tl.quota=(const char*)(t["quota"]|""); tl.taskCount=0;
-      String tid=tl.id; tl.accent=accentFor(tid);
+      String tid=tl.id; tl.name=knownToolName(tid); tl.accent=accentFor(tid);
       // 额度水位（会话/周/月已用 %）：Codex 来自本地 rollout，Claude 来自油猴脚本推的 claude.ai usage，
       // Cursor 是按月计费所以只有月窗口。*_tokens = 本窗口期内烧掉的 token（本机计的，老节点没有）。
       tl.wkPct=-1; tl.sesPct=-1; tl.monPct=-1; tl.wkReset=0; tl.sesReset=0; tl.monReset=0;
@@ -732,34 +1206,96 @@ bool parseNodes(const String& payload){
     }
     g_nodeCount++;
   }
+  // 中转偶发把窗口短暂上报成 0/0；先把它视作缺测，保留上一份有效读数。
+  // 真正的大幅变化需要连续两帧一致才接纳，避免 49% / 0% 来回闪跳。
+  for(int i=0;i<g_quotaCount;i++)stabilizePrimaryQuota(g_quota[i]);
+  // 可选时序只影响 TOKEN 柱图；旧中转没有这些字段时保持总量并显示“暂无时序”，不伪造趋势。
+  mergeOptionalTokenSeries(doc.as<JsonObject>());
   // 按本月用量从大到小（报不出数的排最后）——最费的那个应该在第一行
   for(int i=1;i<g_useCount;i++){
     UseTool key=g_use[i]; int j=i-1;
     while(j>=0 && ((!g_use[j].known && key.known) || (g_use[j].known==key.known && g_use[j].m<key.m))){ g_use[j+1]=g_use[j]; j--; }
     g_use[j+1]=key;
   }
+  Serial.printf("[AISP][%lu][PARSE_OK] fetch=%u nodes=%d quota_tools=%d usage_tools=%d payload_bytes=%u heap=%u min_heap=%u largest_block=%u\n",
+    millis(),g_fetchSequence,g_nodeCount,g_quotaCount,g_useCount,payload.length(),ESP.getFreeHeap(),ESP.getMinFreeHeap(),
+    heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
   return true;
 }
 
 // ===== 取数（HTTPS + X-Token）=====
 // 网络阶段和 JSON/界面阶段分开：运行时 HTTPS 在后台任务等待，主循环才能稳定驱动 1 秒亮/暗动画。
-bool fetchPayload(int& httpCode,String& payload){
-  String url=RELAY_URL; if(url.length()==0){httpCode=0;return false;}
+void rememberFetchResult(unsigned long started,const String& payload){
+  g_lastFetchElapsedMs=millis()-started;
+  g_lastPayloadBytes=payload.length();
+}
+bool fetchPayloadOnce(int& httpCode,String& payload,uint8_t attempt){
+  unsigned long started=millis(); payload="";
+  g_lastHttpExpectedBytes=-1; g_lastHttpContentType=""; g_lastHttpContentEncoding=""; g_lastHttpTransferEncoding="";
+  String url=RELAY_URL;
+  if(url.length()==0){
+    httpCode=FETCH_ERR_CONFIG; rememberFetchResult(started,payload);
+    logErrorPayload("config","relay_url_empty",httpCode,payload); return false;
+  }
   bool https=url.startsWith("https");
   HTTPClient http; WiFiClient plain; WiFiClientSecure secure;
-  if(https){ secure.setInsecure(); if(!http.begin(secure,url)){httpCode=-1;return false;} }
-  else { if(!http.begin(plain,url)){httpCode=-1;return false;} }
+  // Cloudflare currently answers HTTP/1.1 with chunked + keep-alive. ESP32 HTTPClient can
+  // intermittently finish that path with a 200 status but a zero-byte String. HTTP/1.0 makes
+  // the response close-delimited and removes that ambiguous completion path.
+  http.useHTTP10(true);
+  if(https){
+    secure.setInsecure();
+    if(!http.begin(secure,url)){
+      httpCode=-1; rememberFetchResult(started,payload);
+      logErrorPayload("http_begin","https_begin_failed",httpCode,payload); return false;
+    }
+  } else if(!http.begin(plain,url)){
+    httpCode=-1; rememberFetchResult(started,payload);
+    logErrorPayload("http_begin","http_begin_failed",httpCode,payload); return false;
+  }
+  const char* responseHeaders[]={"Content-Type","Content-Length","Content-Encoding","Transfer-Encoding"};
+  http.collectHeaders(responseHeaders,4);
   if(strlen(RELAY_TOKEN)>0) http.addHeader("X-Token",RELAY_TOKEN);
-  http.setTimeout(4000);
+  http.addHeader("Accept","application/json");
+  http.addHeader("Accept-Encoding","identity");
+  http.addHeader("Connection","close");
+  http.setReuse(false); http.setConnectTimeout(4000); http.setTimeout(4000);
   httpCode=http.GET();
-  if(httpCode!=200){ http.end(); return false; }
-  payload=http.getString(); http.end();
-  return true;
+  g_lastHttpExpectedBytes=http.getSize();
+  g_lastHttpContentType=http.header("Content-Type");
+  g_lastHttpContentEncoding=http.header("Content-Encoding");
+  g_lastHttpTransferEncoding=http.header("Transfer-Encoding");
+  if(httpCode>0)payload=http.getString();
+  rememberFetchResult(started,payload);
+  bool responseLengthMatch=g_lastHttpExpectedBytes<0 || (uint32_t)g_lastHttpExpectedBytes==payload.length();
+  Serial.printf("[AISP][%lu][HTTP] fetch=%u attempt=%u code=%d elapsed_ms=%u expected_bytes=%d actual_bytes=%u length_match=%d content_type=%s content_encoding=%s transfer_encoding=%s heap=%u min_heap=%u largest_block=%u\n",
+    millis(),g_fetchSequence,attempt,httpCode,g_lastFetchElapsedMs,g_lastHttpExpectedBytes,payload.length(),responseLengthMatch?1:0,
+    g_lastHttpContentType.c_str(),g_lastHttpContentEncoding.c_str(),g_lastHttpTransferEncoding.c_str(),
+    ESP.getFreeHeap(),ESP.getMinFreeHeap(),heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+  if(httpCode!=200){
+    String detail=httpCode>0?String("unexpected_status"):String(HTTPClient::errorToString(httpCode));
+    logErrorPayload("http",detail,httpCode,payload); http.end(); return false;
+  }
+  bool bodyOk=validateResponseBody(httpCode,200,payload);
+  http.end();
+  return bodyOk;
+}
+bool fetchPayload(int& httpCode,String& payload){
+  for(uint8_t attempt=1;attempt<=2;attempt++){
+    if(fetchPayloadOnce(httpCode,payload,attempt))return true;
+    if(attempt==2 || !retryableResponseBodyError(httpCode))return false;
+    Serial.printf("[AISP][%lu][RECOVERY] action=response_body_retry fetch=%u next_attempt=2 code=%d payload_bytes=%u heap=%u\n",
+      millis(),g_fetchSequence,httpCode,payload.length(),ESP.getFreeHeap());
+    delay(FETCH_BODY_RETRY_DELAY_MS);
+  }
+  return false;
 }
 bool fetchAndParse(int& httpCode){
+  g_fetchSequence++;
   String payload;
   if(!fetchPayload(httpCode,payload))return false;
-  return parseNodes(payload);
+  if(!parseNodes(payload)){ httpCode=parseFailureFetchCode(); return false; }
+  return true;
 }
 
 String buildBodySig(){
@@ -771,63 +1307,103 @@ String buildBodySig(){
 String buildTokenSig(){
   String s=fmtTokens(g_dayTotal)+"/"+fmtTokens(g_monTotal)+"|";
   // 只比较屏幕实际显示的精度，避免每几个 token 就重画；今日和本月都要进签名。
-  for(int i=0;i<g_useCount;i++){ UseTool&u=g_use[i]; s+=u.id; s+=u.known?"1":"0"; s+=fmtTokens(u.d); s+="/"; s+=fmtTokens(u.m); s+=","; }
+  for(int i=0;i<g_useCount;i++){
+    UseTool&u=g_use[i]; s+=u.id; s+=u.known?"1":"0"; s+=fmtTokens(u.d); s+="/"; s+=fmtTokens(u.m);
+    s+="h"; s+=String(u.hourlyCount); for(int j=0;j<u.hourlyCount;j++)s+=fmtTokens(u.hourly[j]);
+    s+="d"; s+=String(u.dailyCount); for(int j=0;j<u.dailyCount;j++)s+=fmtTokens(u.daily[j]);
+    s+=",";
+  }
   return s;
 }
 
 String buildQuotaSig(){
   String s;
   // 三个窗口的 used/reset + 本窗口 token；变化时只重画中间配额区。
-  for(int i=0;i<g_quotaCount;i++){ QuotaTool&q=g_quota[i]; s+=q.id; s+=q.blocked; s+="s"; s+=String(q.sesUsed,2); s+="@"; s+=q.sesReset; s+="w"; s+=String(q.wkUsed,2); s+="@"; s+=q.wkReset; s+="m"; s+=String(q.monUsed,2); s+="@"; s+=q.monReset; s+="t"; s+=fmtTokens(q.sesTok); s+="/"; s+=fmtTokens(q.wkTok); s+="/"; s+=fmtTokens(q.monTok); s+=";"; }
+  for(int i=0;i<g_quotaCount;i++){ QuotaTool&q=g_quota[i]; s+=q.id; s+=q.blocked; s+="s"; s+=String(q.sesUsed,2); s+="@"; s+=q.sesReset; s+="w"; s+=String(q.wkUsed,2); s+="@"; s+=q.wkReset; s+="m"; s+=String(q.monUsed,2); s+="@"; s+=q.monReset; s+="t"; s+=fmtTokens(q.sesTok); s+="/"; s+=fmtTokens(q.wkTok); s+="/"; s+=fmtTokens(q.monTok); s+="p"; s+=q.promotionalCredit; s+="r"; s+=q.resetCredits; s+="@"; s+=q.resetCreditsExpireAt; s+=";"; }
   return s;
 }
 
-void refreshItems(){ buildItems(); if(g_scroll>=g_itemCount)g_scroll=0; if(g_scroll<0)g_scroll=0; }
+void refreshItems(){ buildItems(); rebuildTaskPages(); }
 
 void noteFetchFailure(int code){
   g_fetchFailures++;
-  if(!g_hasSnapshot){
-    // 首次启动没有旧画面可保留：401 立即说明；普通网络抖动给三次重试机会。
-    if(code!=401 && g_fetchFailures<FETCH_FAIL_GRACE)return;
-    String scr="ERR:"+String(code); if(lastScreen==scr)return; lastScreen=scr;
-    if(code==401) drawMsg("令牌不对","检查 user_config.h 的 RELAY_TOKEN",C_RED);
-    else drawMsg("连不上中转","正在自动重试 · code "+String(code),C_YELLOW);
-    return;
-  }
-  // 已有有效数据时永远保留旧画面。短抖动完全静默，连续失败才在顶栏局部提示。
+  FailureKind kind=classifyFailure(code);
+  if(kind==g_lastFailureKind){ if(g_failureKindStreak<255)g_failureKindStreak++; }
+  else { g_lastFailureKind=kind; g_failureKindStreak=1; }
+  if(kind==FAIL_TRANSPORT){ if(g_transportFailures<255)g_transportFailures++; }
+  else g_transportFailures=0; // 只允许真正连续的 HTTPClient 传输错误触发无线栈重置
+  if(g_transportFailures>=TRANSPORT_FAIL_RESET) g_transportRecoveryPending=true;
+
+  String detail="";
+  if(kind==FAIL_DATA) detail=g_lastParseError.length()?g_lastParseError:"parse_unknown";
+  else if(kind==FAIL_TRANSPORT) detail=HTTPClient::errorToString(code);
+  else if(code==FETCH_ERR_CONFIG) detail="relay_url_empty";
+  else if(code==FETCH_ERR_MUTEX) detail="fetch_mutex_missing";
+  else if(code==FETCH_ERR_TASK) detail="fetch_task_create_failed";
+  else if(kind==FAIL_HTTP) detail="http_status";
+  int rssi=WiFi.status()==WL_CONNECTED?WiFi.RSSI():0;
+  uint32_t elapsedMs=g_lastFetchElapsedMs, payloadBytes=g_lastPayloadBytes;
+  if(code==FETCH_ERR_WIFI || code==FETCH_ERR_MUTEX || code==FETCH_ERR_TASK){ elapsedMs=0; payloadBytes=0; }
+  Serial.printf("[AISP][%lu][FAIL] fetch=%u code=%d kind=%s kind_streak=%u total_streak=%d transport_streak=%u wifi=%d rssi=%d elapsed_ms=%u payload_bytes=%u heap=%u min_heap=%u detail=%s\n",
+    millis(),g_fetchSequence,code,failureKindName(kind),g_failureKindStreak,g_fetchFailures,g_transportFailures,
+    (int)WiFi.status(),rssi,elapsedMs,payloadBytes,ESP.getFreeHeap(),ESP.getMinFreeHeap(),detail.c_str());
+
+  // 401 立即显示；其余错误连续三次后显示完整诊断页。短抖动仍保留旧画面。
+  if(kind!=FAIL_AUTH && g_failureKindStreak<FETCH_FAIL_GRACE)return;
   String next=g_syncState;  // 失败状态一旦出现就保留到真正成功，不能被下一次不同错误清掉
-  if(code==401) next="令牌错误";
-  else if(g_fetchFailures>=FETCH_FAIL_GRACE && next!="令牌错误") next="重连中";
-  if(next!=g_syncState){ g_syncState=next; if(lastScreen=="VIEW")drawHeader(); }
+  if(kind==FAIL_AUTH) next="令牌错误";
+  else if(next!="令牌错误"){
+    if(kind==FAIL_DATA) next="数据异常 "+g_lastParseCode;
+    else if(kind==FAIL_HTTP) next="中转异常";
+    else if(kind==FAIL_INTERNAL) next="固件异常";
+    else next="重连中";
+  }
+  if(next!=g_syncState){
+    Serial.printf("[AISP][%lu][STATE] sync=%s previous=%s kind=%s streak=%u\n",millis(),next.c_str(),g_syncState.c_str(),failureKindName(kind),g_failureKindStreak);
+    g_syncState=next;
+  }
+  drawFailureScreen(kind,code,detail);
 }
 
 void applyParsedUpdate(bool force){
   String bodySig=buildBodySig(), quotaSig=buildQuotaSig(), tokenSig=buildTokenSig();
-  int qRows=quotaRows(), tRows=tokRows();
   bool bodyChanged=bodySig!=lastBodySig, quotaChanged=quotaSig!=lastQuotaSig, tokenChanged=tokenSig!=lastTokenSig;
   bool nodeCountChanged=g_nodeCount!=lastNodeCount;
-  bool layoutChanged=qRows!=lastQuotaRows || tRows!=lastTokenRows;
   bool hadSyncIssue=g_syncState.length()>0;
-  g_fetchFailures=0; g_syncState=""; g_hasSnapshot=true;
+  int recoveredFailures=g_fetchFailures; FailureKind recoveredKind=g_lastFailureKind; uint8_t recoveredKindStreak=g_failureKindStreak;
+  if(hadSyncIssue || recoveredFailures>0){
+    Serial.printf("[AISP][%lu][RECOVERY] action=fetch_ok fetch=%u previous_kind=%s kind_streak=%u total_streak=%d elapsed_ms=%u payload_bytes=%u nodes=%d heap=%u\n",
+      millis(),g_fetchSequence,failureKindName(recoveredKind),recoveredKindStreak,recoveredFailures,g_lastFetchElapsedMs,g_lastPayloadBytes,g_nodeCount,ESP.getFreeHeap());
+  }
+  g_fetchFailures=0; g_transportFailures=0; g_transportRecoveryPending=false;
+  g_lastFailureKind=FAIL_NONE; g_failureKindStreak=0; g_syncState="";
 
-  if(force || lastScreen!="VIEW" || layoutChanged){
+  if(force || lastScreen!="VIEW"){
+    Serial.printf("[AISP][%lu][UI] redraw=full reason=%s page=%u\n",
+      millis(),force?"forced_initial":"screen_restore",(unsigned)g_page);
     refreshItems(); drawAll();
-  } else {
-    // 三段各自清自己的矩形并重画；没有变化的区域完全不碰，避免全屏闪白/闪黑。
-    if(bodyChanged){ refreshItems(); drawBody(); }
-    if(quotaChanged) drawQuotaPanel();
-    if(tokenChanged) drawTokens();
-    if(nodeCountChanged || hadSyncIssue) drawHeader();
+  } else if(bodyChanged || quotaChanged || tokenChanged || nodeCountChanged || hadSyncIssue){
+    if(bodyChanged || nodeCountChanged)refreshItems();
+    Serial.printf("[AISP][%lu][UI] redraw=regions page=%u body=%d quota=%d token=%d nodes=%d recovery=%d\n",
+      millis(),(unsigned)g_page,bodyChanged?1:0,quotaChanged?1:0,tokenChanged?1:0,nodeCountChanged?1:0,hadSyncIssue?1:0);
+    lcd.startWrite();
+    if(quotaChanged)drawSummaryQuota();
+    if(bodyChanged || nodeCountChanged)drawSummaryTasks();
+    if(tokenChanged)drawSummaryTokens();
+    if(hadSyncIssue)drawSummaryStatus();
+    if(g_page==PAGE_QUOTA && quotaChanged)drawQuotaContent();
+    else if(g_page==PAGE_TASKS && (bodyChanged || nodeCountChanged))drawTaskContent();
+    else if(g_page==PAGE_TOKEN && tokenChanged)drawTokenContent();
+    lcd.endWrite();
   }
   lastBodySig=bodySig; lastQuotaSig=quotaSig; lastTokenSig=tokenSig;
-  lastQuotaRows=qRows; lastTokenRows=tRows; lastNodeCount=g_nodeCount;
+  lastNodeCount=g_nodeCount;
 }
 
 void update(bool force){
   if(WiFi.status()!=WL_CONNECTED){
-    unsigned long now=millis();
-    if(now-lastWifiRetry>=WIFI_RETRY_MS){ lastWifiRetry=now; WiFi.reconnect(); }
-    noteFetchFailure(-100); return;
+    retryWiFi();
+    noteFetchFailure(FETCH_ERR_WIFI); return;
   }
   int code=0; bool ok=fetchAndParse(code);
   if(!ok){ noteFetchFailure(code); return; }
@@ -838,23 +1414,23 @@ void fetchWorker(void*){
   int code=0; String payload; bool ok=fetchPayload(code,payload);
   if(g_fetchMutex && xSemaphoreTake(g_fetchMutex,portMAX_DELAY)==pdTRUE){
     g_pendingPayload=payload; g_pendingHttpCode=code; g_pendingFetchOk=ok;
-    g_pendingFetchReady=true; g_fetchBusy=false;
+    g_pendingFetchReady=true; g_fetchBusy=false; g_fetchStartedAt=0;
     xSemaphoreGive(g_fetchMutex);
   }
   vTaskDelete(nullptr);
 }
 
 void requestFetchAsync(){
-  if(!g_fetchMutex){ noteFetchFailure(-101); return; }
+  if(!g_fetchMutex){ noteFetchFailure(FETCH_ERR_MUTEX); return; }
   bool start=false;
   if(xSemaphoreTake(g_fetchMutex,portMAX_DELAY)==pdTRUE){
-    if(!g_fetchBusy&&!g_pendingFetchReady){ g_fetchBusy=true; start=true; }
+    if(!g_fetchBusy&&!g_pendingFetchReady){ g_fetchBusy=true; g_fetchStartedAt=millis(); g_fetchSequence++; start=true; }
     xSemaphoreGive(g_fetchMutex);
   }
   if(!start)return;
   if(xTaskCreatePinnedToCore(fetchWorker,"aisp-fetch",12288,nullptr,1,nullptr,0)!=pdPASS){
-    if(xSemaphoreTake(g_fetchMutex,portMAX_DELAY)==pdTRUE){ g_fetchBusy=false; xSemaphoreGive(g_fetchMutex); }
-    noteFetchFailure(-102);
+    if(xSemaphoreTake(g_fetchMutex,portMAX_DELAY)==pdTRUE){ g_fetchBusy=false; g_fetchStartedAt=0; xSemaphoreGive(g_fetchMutex); }
+    noteFetchFailure(FETCH_ERR_TASK);
   }
 }
 
@@ -863,6 +1439,16 @@ bool fetchIsBusy(){
   bool busy=false;
   if(xSemaphoreTake(g_fetchMutex,portMAX_DELAY)==pdTRUE){ busy=g_fetchBusy; xSemaphoreGive(g_fetchMutex); }
   return busy;
+}
+
+bool fetchIsHung(unsigned long now){
+  if(!g_fetchMutex)return false;
+  bool hung=false;
+  if(xSemaphoreTake(g_fetchMutex,portMAX_DELAY)==pdTRUE){
+    hung=g_fetchBusy && g_fetchStartedAt>0 && now-g_fetchStartedAt>=FETCH_HARD_TIMEOUT_MS;
+    xSemaphoreGive(g_fetchMutex);
+  }
+  return hung;
 }
 
 void consumeFetchResult(){
@@ -877,39 +1463,82 @@ void consumeFetchResult(){
   }
   if(!ready)return;
   if(!ok){ noteFetchFailure(code); return; }
-  if(!parseNodes(payload)){ noteFetchFailure(-2); return; }
+  if(!parseNodes(payload)){ noteFetchFailure(parseFailureFetchCode()); return; }
   applyParsedUpdate(false);
 }
 
-// ===== 自动分页 + 按键 =====
-// 内容超过一页时每 3 秒翻到下一页；手动翻页后停 6 秒，再恢复自动。
-void scrollTo(int s){ int m=maxScroll(); if(s<0)s=0; if(s>m)s=m; if(s!=g_scroll){ g_scroll=s; drawBody(); } }
+// ===== 页面 + 按键 =====
+void initButton(ButtonState& b){ bool state=digitalRead(b.pin); b.rawState=state; b.stableState=state; b.armed=(state==HIGH); b.rawChangedAt=millis(); b.lastPressAt=0; }
+bool buttonPressed(ButtonState& b,unsigned long now){
+  bool raw=digitalRead(b.pin);
+  if(raw!=b.rawState){ b.rawState=raw; b.rawChangedAt=now; }
+  if(raw==b.stableState || now-b.rawChangedAt<BUTTON_DEBOUNCE_MS)return false;
+  b.stableState=raw;
+  if(raw==HIGH){ b.armed=true; return false; }
+  if(!b.armed)return false;
+  b.armed=false; // 必须稳定释放后才重新上膛；长按和触点回弹都不能重复触发
+  if(b.lastPressAt>0 && now-b.lastPressAt<BUTTON_RETRIGGER_GUARD_MS)return false;
+  b.lastPressAt=now; return true;
+}
+void wakeScreen(){
+  if(!g_screenSleeping)return;
+  lcd.wakeup(); g_screenSleeping=false; g_k4HeldAt=0; g_k4LongHandled=false;
+  Serial.printf("[AISP][%lu][UI] screen=wake page=%u\n",millis(),(unsigned)g_page);
+  drawAll();
+}
+void changePage(int delta){
+  int page=((int)g_page+delta+(int)PAGE_COUNT)%(int)PAGE_COUNT;
+  g_page=(ScreenPage)page;
+  Serial.printf("[AISP][%lu][UI] page=%u\n",millis(),(unsigned)g_page);
+  if(lastScreen=="VIEW"){ lcd.startWrite(); drawDetail(); drawFooter(); lcd.endWrite(); }
+}
 void readButtons(){
-  bool k1=digitalRead(KEY1),k2=digitalRead(KEY2),k3=digitalRead(KEY3),k4=digitalRead(KEY4); unsigned long now=millis();
-  if(now-lastKey>=DEBOUNCE){
-    if(k1L==HIGH&&k1==LOW){lastKey=now; lastManualPage=now; lastPageSwitch=now; scrollTo(g_scroll-1);}
-    if(k2L==HIGH&&k2==LOW){lastKey=now; lastManualPage=now; lastPageSwitch=now; scrollTo(g_scroll+1);}
-    if(k3L==HIGH&&k3==LOW){lastKey=now; lastManualPage=now; lastPageSwitch=now; scrollTo(0);}
-    if(k4L==HIGH&&k4==LOW){lastKey=now; g_showMonthTokens=!g_showMonthTokens; if(lastScreen=="VIEW")drawTokens();}
+  unsigned long now=millis();
+  bool p1=buttonPressed(k1Button,now), p2=buttonPressed(k2Button,now);
+  bool p3=buttonPressed(k3Button,now), p4=buttonPressed(k4Button,now);
+  if(g_screenSleeping){
+    if(p1||p2||p3||p4)wakeScreen();
+    return;
   }
-  k1L=k1;k2L=k2;k3L=k3;k4L=k4;
+  if(p1)changePage(-1);
+  if(p2)changePage(1);
+  if(p3){
+    if(lastScreen!="VIEW"){
+      if(WiFi.status()==WL_CONNECTED)requestFetchAsync(); else requestManualReconnect();
+    } else if(g_page==PAGE_QUOTA){
+      requestFetchAsync();
+    } else if(g_page==PAGE_TASKS){
+      g_taskPage=(g_taskPage+1)%g_taskPageCount; lcd.startWrite(); drawDetail(); drawFooter(); lcd.endWrite();
+    } else {
+      g_showMonthTokens=!g_showMonthTokens; lcd.startWrite(); drawDetail(); drawFooter(); lcd.endWrite();
+    }
+  }
+  if(p4){ g_k4HeldAt=now; g_k4LongHandled=false; }
+  if(k4Button.stableState==HIGH)g_k4HeldAt=0;
+  if(lastScreen=="VIEW" && k4Button.stableState==LOW && g_k4HeldAt>0 && !g_k4LongHandled && now-g_k4HeldAt>=SCREEN_HOLD_MS){
+    g_k4LongHandled=true; g_screenSleeping=true;
+    Serial.printf("[AISP][%lu][UI] screen=sleep page=%u\n",now,(unsigned)g_page);
+    lcd.sleep();
+  }
 }
 
 // ===== 初始化 / 主循环 =====
 void setup(){
   Serial.begin(115200); delay(400);
+  Serial.printf("\n[AISP][%lu][BOOT] version=%s reset_reason=%d heap=%u min_heap=%u sdk=%s\n",millis(),AISTATUS_VERSION,(int)esp_reset_reason(),ESP.getFreeHeap(),ESP.getMinFreeHeap(),ESP.getSdkVersion());
   pinMode(KEY1,INPUT_PULLUP); pinMode(KEY2,INPUT_PULLUP); pinMode(KEY3,INPUT_PULLUP); pinMode(KEY4,INPUT_PULLUP);
-  k1L=digitalRead(KEY1); k2L=digitalRead(KEY2); k3L=digitalRead(KEY3); k4L=digitalRead(KEY4);
+  initButton(k1Button); initButton(k2Button); initButton(k3Button); initButton(k4Button);
   lcd.init(); lcd.setRotation(0);  // LCD_INVERT 已由 panel config 在初始化时应用，不再运行时覆盖
 #if USE_CJK_FONT
   lcd.setFont(&fonts::efontCN_16);
 #endif
   lcd.setTextSize(1);
-  C_BG=lcd.color565(0,0,0); C_FG=lcd.color565(232,232,234); C_DIM=lcd.color565(162,165,172); C_DIM2=lcd.color565(120,124,132);
-  C_HAIR=lcd.color565(48,50,56); C_DEVBG=lcd.color565(32,35,42);
-  C_GREEN=lcd.color565(34,224,122); C_YELLOW=lcd.color565(255,192,46); C_RED=lcd.color565(255,77,77);
-  // 各 AI 的品牌色（与桌面端 toolAccent 一致）
-  C_ACC_CLA=lcd.color565(217,119,87); C_ACC_COD=lcd.color565(114,123,247); C_ACC_CUR=lcd.color565(155,158,166); C_ACC_DEF=lcd.color565(107,110,117);
+  C_BG=lcd.color565(10,13,16); C_PANEL=lcd.color565(14,18,22); C_CARD=lcd.color565(15,20,25);
+  C_FG=lcd.color565(230,237,243); C_DIM=lcd.color565(201,209,217); C_DIM2=lcd.color565(139,148,158);
+  C_MUTED=lcd.color565(77,85,96); C_HAIR=lcd.color565(28,33,38); C_DEVBG=C_CARD; C_TRACK=lcd.color565(27,33,41);
+  C_GREEN=lcd.color565(63,185,80); C_YELLOW=lcd.color565(210,153,34); C_RED=lcd.color565(248,81,73);
+  // 各 AI 的低饱和标识色（只用于色条、代号和图表）
+  C_ACC_CLA=lcd.color565(226,115,90); C_ACC_COD=lcd.color565(111,111,240); C_ACC_CUR=lcd.color565(125,133,144); C_ACC_DEF=lcd.color565(107,110,117);
   g_fetchMutex=xSemaphoreCreateMutex();
   connectWiFi(); update(true);
 }
@@ -924,27 +1553,34 @@ void loop(){
       lastBlink=now; g_blinkOn=!g_blinkOn; redrawRunningMarkers();
     }
   } else { wasRunning=false; g_blinkOn=true; lastBlink=now; }
-  if(now-lastManualPage>=MANUAL_HOLD_MS && now-lastPageSwitch>=AUTO_PAGE_MS){
-    lastPageSwitch=now; int next=nextPageStart(g_scroll); if(next!=g_scroll){ g_scroll=next; drawBody(); }
-  }
-  // 顶栏时钟独立局部刷新；不再依赖数据变化触发整屏重画。
-  static unsigned long lastClock=0;
-  if(lastScreen=="VIEW" && !g_syncState.length() && now-lastClock>=60000){ lastClock=now; drawHeader(); }
   // 配额倒计时要自己走字（服务端载荷不变，签名不会变），到点自动转绿。
-  // 30s 更新中区时同步重算上区边界；保持当前 K1/K2 滚动位置，不重画 token 区。
   static unsigned long lastCd=0;
-  if(g_hasQuotaClock && now-lastCd>=30000){ lastCd=now; refreshItems(); drawBody(); drawQuotaPanel(); }
+  if(!g_screenSleeping && g_hasQuotaClock && now-lastCd>=30000){
+    lastCd=now;
+    lcd.startWrite(); drawSummaryQuota(); if(g_page==PAGE_QUOTA)drawQuotaContent(); lcd.endWrite();
+  }
   // 网络请求放到低优先级后台任务；主循环只消费完成后的字符串并局部更新界面。
   consumeFetchResult();
+  // 错误页 K3 是确定性的联网复位键：不等待可能卡死的 TLS 任务，短提示后直接重启 MCU。
+  if(g_manualRestartPending && now-g_manualRestartAt>=MANUAL_RESTART_DELAY_MS){ ESP.restart(); return; }
+  // connect/read 超时之外再加总时限；若底层 DNS/TLS 没返回，只能重启才能安全收掉卡死任务。
+  if(fetchIsHung(now)){
+    Serial.printf("[AISP][%lu][RECOVERY] action=mcu_restart reason=fetch_hung fetch=%u elapsed_ms=%lu wifi=%d rssi=%d heap=%u min_heap=%u\n",
+      now,g_fetchSequence,g_fetchStartedAt>0?now-g_fetchStartedAt:0,(int)WiFi.status(),WiFi.status()==WL_CONNECTED?WiFi.RSSI():0,ESP.getFreeHeap(),ESP.getMinFreeHeap());
+    g_syncState="网络重启";
+    if(lastScreen=="VIEW" && !g_screenSleeping){ lcd.startWrite(); drawSummaryStatus(); lcd.endWrite(); }
+    delay(120); ESP.restart(); return;
+  }
+  if(g_transportRecoveryPending && !fetchIsBusy() && (g_lastRadioRestart==0 || now-g_lastRadioRestart>=RADIO_RECOVERY_COOLDOWN_MS)) restartWiFiRadio();
   static unsigned long lastFetch=0;
   if(now-lastFetch>=3000){
     lastFetch=now;
     if(WiFi.status()!=WL_CONNECTED){
       // 正在结束的 HTTPS 任务会自行回报失败；避免同时 reconnect() 争用 Wi-Fi 客户端。
       if(!fetchIsBusy()){
-        if(now-lastWifiRetry>=WIFI_RETRY_MS){ lastWifiRetry=now; WiFi.reconnect(); }
-        noteFetchFailure(-100);
+        retryWiFi();
+        noteFetchFailure(FETCH_ERR_WIFI);
       }
-    } else requestFetchAsync();
+    } else { g_wifiReconnectAttempts=0; requestFetchAsync(); }
   }
 }

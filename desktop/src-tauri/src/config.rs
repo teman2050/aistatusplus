@@ -9,6 +9,8 @@ use std::sync::{Arc, Mutex};
 pub struct Config {
     pub theme: String,          // "dark" | "light"
     pub floating_visible: bool, // whether the floating widget is shown
+    #[serde(default = "default_floating_surface")]
+    pub floating_surface: String, // "classic" | "hud"
     pub opacity: f64,           // 0.6 ~ 1.0, floating widget only
     pub always_on_top: bool,
     pub tools_enabled: HashMap<String, bool>, // tool_id -> shown or not
@@ -57,6 +59,17 @@ fn default_lang() -> String {
 
 fn default_view_mode() -> String {
     "normal".to_string()
+}
+
+fn default_floating_surface() -> String {
+    "classic".to_string()
+}
+
+pub fn normalize_floating_surface(surface: &str) -> String {
+    match surface {
+        "hud" => "hud".to_string(),
+        _ => "classic".to_string(),
+    }
 }
 
 /// The floating widget's three views. Anything else on disk (older build, hand-edited file)
@@ -118,6 +131,7 @@ impl Default for Config {
         Config {
             theme: "dark".to_string(),
             floating_visible: true,
+            floating_surface: default_floating_surface(),
             opacity: 0.95,
             always_on_top: true,
             tools_enabled: tools,
@@ -189,6 +203,11 @@ pub fn load(dir: &PathBuf) -> Config {
         .and_then(|s| serde_json::from_str::<Config>(&s).ok())
         .unwrap_or_default();
     let mut changed = false;
+    let floating_surface = normalize_floating_surface(&config.floating_surface);
+    if config.floating_surface != floating_surface {
+        config.floating_surface = floating_surface;
+        changed = true;
+    }
     // Configs written before view_mode existed only carry `compact`; carry that choice over.
     config.view_mode = normalize_view_mode(&config.view_mode, config.compact);
     config.compact = config.view_mode == "compact";
@@ -231,6 +250,13 @@ mod tests {
             assert_eq!(normalize_view_mode(mode, false), mode);
             assert_eq!(normalize_view_mode(mode, true), mode);
         }
+    }
+
+    #[test]
+    fn normalize_floating_surface_keeps_hud_and_defaults_to_classic() {
+        assert_eq!(normalize_floating_surface("hud"), "hud");
+        assert_eq!(normalize_floating_surface("classic"), "classic");
+        assert_eq!(normalize_floating_surface("bogus"), "classic");
     }
 
     #[test]

@@ -113,6 +113,35 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
+/// Reject transport-success responses that are unusable as an aggregate. Keeping this check in
+/// the desktop client prevents an empty/truncated relay body from replacing the last good cache
+/// and gives the UI a stable error instead of a later JSON.parse failure.
+fn validate_summary_body(body: &str) -> Result<(), String> {
+    if body.trim().is_empty() {
+        return Err("empty_body".to_string());
+    }
+    let value: serde_json::Value =
+        serde_json::from_str(body).map_err(|e| format!("invalid_json:{e}"))?;
+    if value.get("ok").and_then(serde_json::Value::as_bool) != Some(true) {
+        return Err("ok_false_or_missing".to_string());
+    }
+    if !value
+        .get("nodes")
+        .map(serde_json::Value::is_array)
+        .unwrap_or(false)
+    {
+        return Err("nodes_missing_or_not_array".to_string());
+    }
+    Ok(())
+}
+
+fn mark_pull_failure(cache: &Arc<Mutex<RelaySummary>>, error: String) {
+    let mut c = cache.lock().unwrap();
+    // Preserve body/fetched_at: a transient bad response must not erase the last usable snapshot.
+    c.ok = false;
+    c.error = error;
+}
+
 /// Poll the relay's aggregate into `cache` for the full view.
 ///
 /// The same relay token is used for both reporting this machine and reading the aggregate.
@@ -142,33 +171,40 @@ pub fn start_pull(config: Arc<Mutex<Config>>, cache: Arc<Mutex<RelaySummary>>) {
                 continue;
             }
             let endpoint = format!("{}/api/nodes/summary", url.trim_end_matches('/'));
-            let req = agent.get(&endpoint).set("X-Token", &token);
+            let req = agent
+                .get(&endpoint)
+                .set("X-Token", &token)
+                .set("Accept", "application/json")
+                .set("Accept-Encoding", "identity")
+                .set("Connection", "close");
             match req.call() {
                 Ok(resp) => match resp.into_string() {
-                    Ok(body) => {
-                        let mut c = cache.lock().unwrap();
-                        *c = RelaySummary {
-                            ok: true,
-                            body,
-                            error: String::new(),
-                            fetched_at: now_secs(),
-                        };
-                    }
+                    Ok(body) => match validate_summary_body(&body) {
+                        Ok(()) => {
+                            let mut c = cache.lock().unwrap();
+                            *c = RelaySummary {
+                                ok: true,
+                                body,
+                                error: String::new(),
+                                fetched_at: now_secs(),
+                            };
+                        }
+                        Err(e) => {
+                            mark_pull_failure(&cache, format!("invalid_summary:{e}"));
+                        }
+                    },
                     Err(e) => {
-                        let mut c = cache.lock().unwrap();
-                        c.ok = false;
-                        c.error = e.to_string();
+                        mark_pull_failure(&cache, format!("read_failed:{e}"));
                     }
                 },
                 Err(e) => {
-                    let mut c = cache.lock().unwrap();
-                    c.ok = false;
                     // 401 means the relay token is wrong/missing — the frontend says so instead of
                     // showing a generic network error the user can't act on.
-                    c.error = match &e {
+                    let error = match &e {
                         ureq::Error::Status(401, _) => "unauthorized".to_string(),
                         other => other.to_string(),
                     };
+                    mark_pull_failure(&cache, error);
                 }
             }
             thread::sleep(PULL_INTERVAL);
@@ -232,6 +268,39 @@ mod tests {
         let c = config_with("https://unused.invalid", "  one-token  ");
         let (_, token) = relay_target(&c.lock().unwrap());
         assert_eq!(token, "one-token");
+    }
+
+    #[test]
+    fn summary_validation_rejects_empty_truncated_and_wrong_shapes() {
+        assert_eq!(validate_summary_body("   ").unwrap_err(), "empty_body");
+        assert!(validate_summary_body(r#"{"ok":true,"nodes":["#)
+            .unwrap_err()
+            .starts_with("invalid_json:"));
+        assert_eq!(
+            validate_summary_body(r#"{"ok":false,"nodes":[]}"#).unwrap_err(),
+            "ok_false_or_missing"
+        );
+        assert_eq!(
+            validate_summary_body(r#"{"ok":true,"nodes":{}}"#).unwrap_err(),
+            "nodes_missing_or_not_array"
+        );
+        assert!(validate_summary_body(r#"{"ok":true,"nodes":[]}"#).is_ok());
+    }
+
+    #[test]
+    fn pull_failure_preserves_the_last_good_snapshot() {
+        let cache = Arc::new(Mutex::new(RelaySummary {
+            ok: true,
+            body: r#"{"ok":true,"nodes":[]}"#.to_string(),
+            error: String::new(),
+            fetched_at: 123,
+        }));
+        mark_pull_failure(&cache, "invalid_summary:empty_body".to_string());
+        let got = cache.lock().unwrap().clone();
+        assert!(!got.ok);
+        assert_eq!(got.body, r#"{"ok":true,"nodes":[]}"#);
+        assert_eq!(got.fetched_at, 123);
+        assert_eq!(got.error, "invalid_summary:empty_body");
     }
 
     /// The full view lives on this: pull the aggregate over real HTTP with the one relay token.

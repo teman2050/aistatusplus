@@ -98,6 +98,13 @@ body {
   cursor: pointer; /* clicking the title cycles normal -> compact -> full */
 }
 
+.board-version {
+  margin-left: 4px;
+  color: var(--dim2);
+  font-weight: 500;
+  letter-spacing: 0;
+}
+
 .board-head-meta {
   letter-spacing: 0;
   font-weight: 500;
@@ -170,9 +177,36 @@ body {
   padding: 0 5px;
 }
 
-.full-sec-empty {
+.full-use-resets {
+  display: grid;
+  grid-template-columns: 42px repeat(3, minmax(0, 1fr));
+  align-items: center;
+  column-gap: 6px;
+  padding: 2px 5px;
+  border-top: 1px solid rgba(112, 156, 190, 0.08);
+  border-bottom: 1px solid rgba(112, 156, 190, 0.08);
   color: var(--dim2);
-  font-size: 11px;
+  font-size: 9px;
+  font-variant-numeric: tabular-nums;
+}
+
+.full-use-resets > span {
+  min-width: 0;
+  white-space: nowrap;
+}
+
+.full-use-resets > span:first-child {
+  opacity: 0.7;
+  letter-spacing: 0.08em;
+}
+
+.full-use-resets > span:not(:first-child) {
+  text-align: right;
+}
+
+.full-use-resets b {
+  color: var(--dim);
+  font-weight: 500;
 }
 
 /* quota groups + usage rows share the accent rail with .tool-section */
@@ -193,7 +227,7 @@ body {
 
 .full-use-row {
   display: grid;
-  grid-template-columns: 74px minmax(0, 1fr) 46px;
+  grid-template-columns: 88px minmax(0, 1fr) 46px;
   column-gap: 6px;
 }
 
@@ -322,6 +356,29 @@ body {
   color: var(--dim2);
 }
 
+.full-quota-extra {
+  display: grid;
+  grid-template-columns: 52px minmax(0, 1fr) auto;
+  column-gap: 5px;
+  align-items: center;
+  min-width: 0;
+  color: var(--dim2);
+}
+
+.full-quota-extra-value {
+  color: var(--fg);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.full-quota-extra-expiry {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: right;
+}
+
 .full-use-total {
   text-align: right;
   color: var(--fg);
@@ -340,41 +397,16 @@ body {
 
 /* compact small window: only the top bar remains; drop the divider and bottom margin */
 .board-header.compact-bar {
+  justify-content: flex-end;
+  font-size: 9px;
+  line-height: 1;
   padding: 2px;
   margin-bottom: 0;
   border-bottom: none;
 }
 
-.bar-badges {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.bar-overflow {
-  color: var(--dim);
-  font-size: 11px;
-  letter-spacing: 0;
-}
-
-.collapse-btn {
-  background: rgba(255, 255, 255, 0.05);
-  border: none;
-  border-radius: 7px;
-  color: var(--dim);
-  font-size: 13px;
-  cursor: pointer;
-  padding: 0;
-  min-width: 28px;
-  height: 20px;
-  line-height: 1;
-  text-align: center;
-  transition: background 0.15s ease, color 0.15s ease;
-}
-
-.collapse-btn:hover {
-  color: var(--fg);
-  background: rgba(255, 255, 255, 0.11);
+.board-header.compact-bar .compact-version {
+  margin-left: 0;
 }
 
 /* tools: no inner card, just the brand accent bar + a hairline between tools, avoiding a doubled "outer frame + inner panel" */
@@ -478,16 +510,6 @@ body {
 
 .idle-text {
   color: var(--dim);
-}
-
-/* tool-level quota row: text isn't dimmed, shown prominently as an error notice */
-.quota-text {
-  flex: 1 1 auto;
-  color: var(--fg);
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
 
 .task-row {
@@ -602,25 +624,6 @@ body {
   font-variant-numeric: tabular-nums;
 }
 
-/* approaching-limit warning row (Codex 5h / weekly), before the account is actually blocked:
-   amber, a plain warning glyph (no ring) — deliberately calmer than the red exhausted clock. */
-.quota-warn-icon {
-  border: none;
-  color: var(--yellow);
-  font-size: 14px;
-  font-weight: 700;
-}
-
-.quota-warn-text {
-  flex: 1 1 auto;
-  color: var(--yellow);
-  font-size: 12px;
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
 .quota-warning-icon {
   flex: 0 0 18px;
   width: 18px;
@@ -650,13 +653,6 @@ body {
 .status-icon.net-down {
   border-color: var(--red); /* confirmed offline: red ring ⇄ */
   color: var(--red);
-}
-
-.compact-icons {
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  flex-wrap: wrap;
 }
 
 @keyframes blink {
@@ -766,12 +762,6 @@ body {
   font-size: 11px;
   color: var(--dim);
   margin-bottom: 6px;
-}
-
-.panel-empty {
-  color: var(--dim);
-  font-size: 12px;
-  padding: 2px 0 4px;
 }
 
 /* onboarding when no tools are detected */

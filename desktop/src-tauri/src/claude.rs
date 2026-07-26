@@ -29,15 +29,8 @@ struct ClaudeActivity {
     transcript_path: String,
 }
 
-fn home_dir() -> PathBuf {
-    std::env::var("HOME")
-        .or_else(|_| std::env::var("USERPROFILE"))
-        .map(PathBuf::from)
-        .unwrap_or_default()
-}
-
 fn claude_projects_dir() -> PathBuf {
-    home_dir().join(".claude").join("projects")
+    crate::claude_hooks::claude_config_dir().join("projects")
 }
 
 fn recently_modified(path: &Path, window: Duration) -> bool {

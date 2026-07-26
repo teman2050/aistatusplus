@@ -91,7 +91,7 @@ describe("mergeLocalAndRelay", () => {
   });
 
   it("drops a stale relay id when the same local machine name is reused", () => {
-    const local = node({ id: "new-id", name: "win home", online: true });
+    const local = node({ id: "new-id", name: "winhome", online: true });
     const relay = [
       node({ id: "old-id", name: "Win Home", online: false }),
       node({ id: "mac", name: "iMac Office", online: true }),

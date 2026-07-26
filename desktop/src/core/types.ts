@@ -27,6 +27,13 @@ export interface QuotaUsage {
   h5_tokens?: number;
   week_tokens?: number;
   month_tokens?: number;
+  /** Provider account extras sampled by the browser userscripts. */
+  promotional_credit?: string;
+  /** Legacy name emitted by AIStatus+ <= 1.1.11. */
+  current_balance?: string;
+  reset_credits?: number;
+  reset_credits_expire_at?: number;
+  extras_updated_at?: number;
 }
 
 export interface ToolInfo {
@@ -60,10 +67,30 @@ export interface UsageToolEntry {
   m: number;
 }
 
+export interface QuotaResetRecord {
+  last: number; // observed percentage drop, epoch milliseconds
+  next: number; // inferred active-window reset, epoch milliseconds
+}
+
+export interface ClaudeQuotaResets {
+  h5: QuotaResetRecord;
+  week: QuotaResetRecord;
+  month: QuotaResetRecord;
+}
+
+export interface ClaudeEquivalentCalibration {
+  source_week: string;
+  tokens: number;
+  percent: number;
+  tokens_per_percent: number;
+}
+
 export interface NodeUsage {
   day?: string;
   month?: string;
   tools?: UsageToolEntry[];
+  quota_resets?: ClaudeQuotaResets;
+  claude_equivalent_calibration?: ClaudeEquivalentCalibration;
 }
 
 /**

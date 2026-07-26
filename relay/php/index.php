@@ -60,6 +60,17 @@ function compare_tools(array $a, array $b): int {
     $bOrder = $order[$bId] ?? count($order);
     return ($aOrder <=> $bOrder) ?: strcmp($aId, $bId);
 }
+
+function normalize_tool_names(array $body): array {
+    if (!is_array($body['tools'] ?? null)) return $body;
+    foreach ($body['tools'] as &$tool) {
+        if (is_array($tool) && ($tool['tool_id'] ?? '') === 'codex') {
+            $tool['tool_name'] = 'ChatGPT';
+        }
+    }
+    unset($tool);
+    return $body;
+}
 function body_json() {
     $raw = file_get_contents('php://input');
     $raw = ltrim((string)$raw, "\xEF\xBB\xBF \t\r\n");
@@ -94,6 +105,15 @@ function update_json(string $file, callable $fn): bool {
     @flock($fp, LOCK_UN);
     fclose($fp);
     return true;
+}
+
+/// Display names are not identities. This compact form only exists to repair old records that
+/// predate token-bound identity (for example `Win Home` and `winhome`). New arbitrary renames are
+/// matched through the registered device token's last node_id instead.
+function canonical_machine_name(string $name): string {
+    $trimmed = trim($name);
+    $compact = preg_replace('/\s+/u', '', $trimmed);
+    return strtolower(is_string($compact) ? $compact : $trimmed);
 }
 
 // ================= token 用量台账 =================
@@ -239,6 +259,63 @@ function usage_names(string $dir, string $nodeId, array $body): void {
     });
 }
 
+/// Merge two copies of one physical device's cumulative watermarks. Token/model ledgers contain
+/// numbers, while quota ledgers contain nested {p,r} objects; recursively taking the maximum is
+/// idempotent and prevents a rename from doubling the same device's usage.
+function usage_merge_watermarks($current, $incoming) {
+    if (is_array($current) && is_array($incoming)) {
+        foreach ($incoming as $key => $value) {
+            $current[$key] = array_key_exists($key, $current)
+                ? usage_merge_watermarks($current[$key], $value)
+                : $value;
+        }
+        return $current;
+    }
+    if (is_numeric($current) && is_numeric($incoming)) return max((int)$current, (int)$incoming);
+    return $incoming;
+}
+
+/// Move every historical ledger bucket from replaced node ids to the latest node id. This runs
+/// only when a registered device token or the legacy compact-name repair identifies one machine.
+function usage_rekey_nodes(string $dir, array $oldIds, string $newId, string $newName): void {
+    $oldIds = array_values(array_unique(array_filter($oldIds, fn($id) => is_string($id) && $id !== '' && $id !== $newId)));
+    if (!$oldIds) return;
+
+    $files = glob($dir . '/usage-*.json') ?: [];
+    foreach ($files as $file) {
+        $base = basename($file);
+        if (!preg_match('/^usage-(?:(?:models|quota)-)?\d{4}-\d{2}\.json$/', $base)) continue;
+        $probe = load_json($file);
+        $hasOld = false;
+        foreach ($probe as $byNode) {
+            if (!is_array($byNode)) continue;
+            foreach ($oldIds as $oldId) {
+                if (array_key_exists($oldId, $byNode)) { $hasOld = true; break 2; }
+            }
+        }
+        if (!$hasOld) continue;
+        update_json($file, function (array $ledger) use ($oldIds, $newId): array {
+            foreach ($ledger as $day => $byNode) {
+                if (!is_array($byNode)) continue;
+                foreach ($oldIds as $oldId) {
+                    if (!array_key_exists($oldId, $byNode)) continue;
+                    $byNode[$newId] = usage_merge_watermarks($byNode[$newId] ?? [], $byNode[$oldId]);
+                    unset($byNode[$oldId]);
+                }
+                $ledger[$day] = $byNode;
+            }
+            return $ledger;
+        });
+    }
+
+    $namesFile = $dir . '/usage-names.json';
+    update_json($namesFile, function (array $names) use ($oldIds, $newId, $newName): array {
+        foreach ($oldIds as $oldId) unset($names['nodes'][$oldId]);
+        if ($newName !== '') $names['nodes'][$newId] = $newName;
+        return $names;
+    });
+}
+
 /// 记录每个工具的「周额度已用 %」到按月分片 data/usage-quota-YYYY-MM.json：
 ///   { "2026-07-15": { "<node>": { "claude_code": {"p":40,"r":1784...}, "codex": {"p":78,...} } } }
 /// 和 token 一样【取当天最大值】——周 % 在一周内基本单调上升，取 max 抗乱序/重启。
@@ -271,6 +348,9 @@ function usage_quota_fold(string $dir, string $nodeId, array $body): void {
     });
 }
 
+// Allow the CLI regression test to load the real helper functions without entering HTTP routing.
+if (PHP_SAPI === 'cli' && getenv('AISP_RELAY_HELPER_TEST') === '1') return;
+
 $token = req_token();
 
 // ---- 看板首页 ----
@@ -293,19 +373,44 @@ if ($method === 'POST' && $path === '/api/node/report') {
     if ($body === null) out(400, ['ok' => false, 'error' => 'bad json']);
     $id = (isset($body['id']) && is_string($body['id']) && $body['id'] !== '') ? $body['id'] : null;
     if ($id === null) out(400, ['ok' => false, 'error' => 'missing id']);
-    update_json($nodesFile, function (array $nodes) use ($id, $body, $now, $cfg): array {
-        $incomingName = strtolower(trim((string)($body['name'] ?? '')));
+    // A registered device token owns one physical-device identity. If a reinstall/OS rename
+    // changes the generated node id, replace its previous id and carry the history forward.
+    // The shared access token is deliberately excluded because many computers may use it.
+    $boundNodeId = ($secure && is_string($token) && isset($tokens[$token]))
+        ? (string)($tokens[$token]['node_id'] ?? '')
+        : '';
+    $incomingName = (string)($body['name'] ?? '');
+    $incomingNameKey = canonical_machine_name($incomingName);
+    $replacedIds = [];
+    if ($boundNodeId !== '' && $boundNodeId !== $id) $replacedIds[] = $boundNodeId;
+    // One-time repair for history already split before token-bound replacement existed.
+    if ($incomingNameKey !== '') {
+        $knownNames = load_json($dataDir . '/usage-names.json');
+        foreach (($knownNames['nodes'] ?? []) as $oldId => $oldName) {
+            if ((string)$oldId !== $id && canonical_machine_name((string)$oldName) === $incomingNameKey) {
+                $replacedIds[] = (string)$oldId;
+            }
+        }
+    }
+    $nodesSaved = update_json($nodesFile, function (array $nodes) use ($id, $body, $now, $cfg, $boundNodeId, $incomingNameKey, &$replacedIds): array {
         foreach ($nodes as $k => $n) {
-            if (($now - (int)($n['ts'] ?? 0)) > (int)$cfg['prune_ttl']) unset($nodes[$k]);
-            if ((string)$k !== $id && $incomingName !== '') {
+            if (($now - (int)($n['ts'] ?? 0)) > (int)$cfg['prune_ttl']) { unset($nodes[$k]); continue; }
+            if ((string)$k !== $id) {
                 $oldBody = is_array($n['body'] ?? null) ? $n['body'] : [];
-                $oldName = strtolower(trim((string)($oldBody['name'] ?? '')));
-                if ($oldName === $incomingName) unset($nodes[$k]);
+                $sameTokenDevice = $boundNodeId !== '' && (string)$k === $boundNodeId;
+                $sameLegacyName = $incomingNameKey !== ''
+                    && canonical_machine_name((string)($oldBody['name'] ?? '')) === $incomingNameKey;
+                if ($sameTokenDevice || $sameLegacyName) {
+                    $replacedIds[] = (string)$k;
+                    unset($nodes[$k]);
+                }
             }
         }
         $nodes[$id] = ['ts' => $now, 'body' => $body];
         return $nodes;
     });
+    if (!$nodesSaved) out(500, ['ok' => false, 'error' => 'node store unavailable']);
+    usage_rekey_nodes($dataDir, $replacedIds, $id, $incomingName);
     if ($secure && is_string($token) && isset($tokens[$token])) {
         update_json($tokensFile, function (array $tk) use ($token, $now, $id): array {
             if (isset($tk[$token])) { $tk[$token]['last_seen'] = $now; $tk[$token]['node_id'] = $id; }
@@ -578,7 +683,7 @@ if ($method === 'GET' && $path === '/api/nodes/summary') {
     $nodes = load_json($nodesFile);
     $arr = [];
     foreach ($nodes as $id => $n) {
-        $body = is_array($n['body'] ?? null) ? $n['body'] : [];
+        $body = normalize_tool_names(is_array($n['body'] ?? null) ? $n['body'] : []);
         $ts = (int)($n['ts'] ?? 0);
         $body['id'] = (string)$id;
         $body['online'] = ($now - $ts) < (int)$cfg['online_ttl'];

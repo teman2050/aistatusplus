@@ -1,5 +1,6 @@
 //! Manage AIStatus+'s own hook entries in Claude Code's global settings
-//! (~/.claude/settings.json), so packaged builds connect to Claude Code out of the box
+//! (`$CLAUDE_CONFIG_DIR/settings.json`, or `~/.claude/settings.json` by default), so
+//! packaged builds connect to Claude Code out of the box
 //! without Python or the repo installer scripts.
 //!
 //! Ownership rule: only entries whose command ends with `--hook claude-plus` (this app
@@ -9,6 +10,7 @@
 //! are preserved as-is, including key order (serde_json's preserve_order keeps layout stable).
 
 use serde_json::{json, Map, Value};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 /// Same event set as scripts/install-claude-hooks.py.
@@ -34,8 +36,24 @@ pub(crate) fn home_dir() -> PathBuf {
         .unwrap_or_default()
 }
 
+fn resolve_config_dir(home: &Path, configured: Option<OsString>) -> PathBuf {
+    configured
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".claude"))
+}
+
+/// Claude Code relocates both settings and transcripts when CLAUDE_CONFIG_DIR is set.
+/// The reported failure was on Windows (`P:\...`), but the environment-variable lookup
+/// and `PathBuf` handling are deliberately platform-neutral: macOS keeps `$HOME/.claude`
+/// unless its own `$CLAUDE_CONFIG_DIR` is set. Keep this resolver shared with the transcript
+/// watcher so the two detection paths cannot silently point at different installations.
+pub(crate) fn claude_config_dir() -> PathBuf {
+    resolve_config_dir(&home_dir(), std::env::var_os("CLAUDE_CONFIG_DIR"))
+}
+
 fn settings_path() -> PathBuf {
-    home_dir().join(".claude").join("settings.json")
+    claude_config_dir().join("settings.json")
 }
 
 fn hook_command(exe: &Path) -> String {
@@ -335,5 +353,33 @@ mod tests {
         fs::write(&settings, "{ not json").unwrap();
         assert!(!apply(&settings, &exe, true).unwrap());
         assert_eq!(fs::read_to_string(&settings).unwrap(), "{ not json");
+    }
+
+    #[test]
+    fn config_dir_uses_claude_override_when_present() {
+        let home = Path::new("C:/Users/Test");
+        assert_eq!(
+            resolve_config_dir(home, Some(OsString::from("P:/Claude/config"))),
+            PathBuf::from("P:/Claude/config")
+        );
+    }
+
+    #[test]
+    fn config_dir_falls_back_to_home_dot_claude() {
+        let windows_home = Path::new("C:/Users/Test");
+        assert_eq!(
+            resolve_config_dir(windows_home, None),
+            PathBuf::from("C:/Users/Test/.claude")
+        );
+        assert_eq!(
+            resolve_config_dir(windows_home, Some(OsString::new())),
+            PathBuf::from("C:/Users/Test/.claude")
+        );
+
+        let macos_home = Path::new("/Users/test");
+        assert_eq!(
+            resolve_config_dir(macos_home, None),
+            PathBuf::from("/Users/test/.claude")
+        );
     }
 }

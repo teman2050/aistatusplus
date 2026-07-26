@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<link rel="icon" href="data:," />
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect x='4' y='4' width='56' height='56' rx='14' fill='%2317191f' stroke='%23727bf7' stroke-width='4'/%3E%3Ccircle cx='18' cy='20' r='4' fill='%232ee27f'/%3E%3Ccircle cx='18' cy='32' r='4' fill='%234aa3ff'/%3E%3Ccircle cx='18' cy='44' r='4' fill='%23ffc94d'/%3E%3Cpath d='M29 20h20M29 32h14M29 44h18' fill='none' stroke='%23f0f2f5' stroke-width='5' stroke-linecap='round'/%3E%3C/svg%3E" />
 <title>AIStatus+ · 全部电脑</title>
 <style>
   :root{
@@ -290,11 +290,11 @@ const toolAccent=id=>TOOL_ACCENTS[id]||"#6b6e75";
 // 显示名。上报载荷里只有【正在连着的】工具带 tool_name，usage 账本里只有 id ——
 // Codex 没开的时候，它的本月用量还在，名字却成了 "codex"。所以认这张表，
 // 再退回节点报的名字 / 用量曲线的名字（中转 usage-names.json 记着），最后才是 id。
-const TOOL_NAMES={claude_code:"Claude Code",codex:"Codex",cursor:"Cursor"};
+const TOOL_NAMES={claude_code:"Claude Code",codex:"ChatGPT",cursor:"Cursor"};
 const TOOL_ORDER=["claude_code","codex","cursor"];
 const toolIdOf=tool=>String(tool?.tool_id||tool?.id||"");
 function compareToolItems(a,b){const ai=toolIdOf(a),bi=toolIdOf(b),ar=TOOL_ORDER.indexOf(ai),br=TOOL_ORDER.indexOf(bi),ax=ar<0?TOOL_ORDER.length:ar,bx=br<0?TOOL_ORDER.length:br;return ax-bx||ai.localeCompare(bi);}
-function orderedTools(tools){return(Array.isArray(tools)?[...tools]:[]).sort(compareToolItems);}
+function orderedTools(tools){return(Array.isArray(tools)?tools.map(t=>({...t,tool_name:toolName(toolIdOf(t),t&&t.tool_name)})):[]).sort(compareToolItems);}
 function seriesName(id){const t=((usageData&&usageData.tools)||[]).find(x=>x&&x.id===id);return t&&t.name&&t.name!==id?t.name:"";}
 const toolName=(id,reported)=>TOOL_NAMES[id]||reported||seriesName(id)||id;
 function taskText(t){if(t.visible_status==="stale")return T.lost;if(t.visible_status==="paused")return T.q_throttled;if(t.summary)return t.summary;if(t.visible_status==="running")return T.working;if(t.visible_status==="waiting")return T.waiting_input;if(t.visible_status==="error")return T.failed;return"";}
@@ -318,7 +318,7 @@ function applyMarquees(){document.querySelectorAll(".marquee").forEach(o=>{const
 
 function aggregateQuota(nodes){
   const byId=new Map(), blocked=[];
-  const get=(id,name)=>{if(!byId.has(id))byId.set(id,{id,name:toolName(id,name),h5:null,week:null,month:null,monthTokens:0,hasMonth:false});const x=byId.get(id);x.name=toolName(id,name||x.name);return x;};
+  const get=(id,name)=>{if(!byId.has(id))byId.set(id,{id,name:toolName(id,name),h5:null,week:null,month:null,monthTokens:0,hasMonth:false,promotionalCredit:null,resetCredits:null,resetCreditsExpireAt:0,extrasUpdatedAt:-1});const x=byId.get(id);x.name=toolName(id,name||x.name);return x;};
   // used=0 且 reset=0 = 这个 AI【没有这种窗口】（Claude 没有月、Cursor 没有 5h/周），
   // 不是「用了 0%」—— 画成「已用 0%」就是凭空发明一个官方不存在的额度。
   // 真实的 0%（比如刚进新的计费周期）一定带着 reset 时刻，不会被这条挡掉。
@@ -344,6 +344,16 @@ function aggregateQuota(nodes){
         row.h5=takeMax(row.h5,q.h5_used,q.h5_reset,q.h5_tokens);
         row.week=takeMax(row.week,q.week_used,q.week_reset,q.week_tokens);
         row.month=takeMax(row.month,q.month_used,q.month_reset,q.month_tokens);
+        const rawPromotionalCredit=q.promotional_credit??q.current_balance;
+        const hasPromotionalCredit=typeof rawPromotionalCredit==="string"&&rawPromotionalCredit.trim();
+        const hasReset=Number.isFinite(Number(q.reset_credits))&&q.reset_credits!==null&&q.reset_credits!=="";
+        const updated=Number(q.extras_updated_at)||0;
+        if((hasPromotionalCredit||hasReset)&&updated>=row.extrasUpdatedAt){
+          row.extrasUpdatedAt=updated;
+          row.promotionalCredit=hasPromotionalCredit?rawPromotionalCredit.trim():null;
+          row.resetCredits=hasReset?Math.max(0,Math.floor(Number(q.reset_credits))):null;
+          row.resetCreditsExpireAt=Number(q.reset_credits_expire_at)||0;
+        }
       }
       if(tool&&tool.quota)blocked.push({id,name:row.name,device:node.name||node.id||"未知电脑",quota:String(tool.quota)});
     });
@@ -352,17 +362,18 @@ function aggregateQuota(nodes){
       if(tool.m!=null&&tool.m!==""){const m=Number(tool.m);if(Number.isFinite(m)&&m>=0){row.monthTokens+=m;row.hasMonth=true;}}
     });
   });
-  const tools=orderedTools([...byId.values()].filter(t=>t.h5||t.week||t.month||t.hasMonth));
+  const tools=orderedTools([...byId.values()].filter(t=>t.h5||t.week||t.month||t.hasMonth||t.promotionalCredit!==null||t.resetCredits!==null));
   blocked.sort((a,b)=>compareToolItems(a,b)||String(a.device).localeCompare(String(b.device)));
   return{tools,blocked};
 }
 function formatQuotaReset(epoch){return formatEpochReset(epoch);}
 function quotaMetric(label,slot){if(!slot)return"";const pct=Math.max(0,Math.min(100,Math.round(slot.percent)));const reset=formatQuotaReset(slot.reset);const tok=(slot.tokens>0)?formatTokens(slot.tokens):"";return`<div class="quota-metric"><span class="label">${esc(label)}</span><span class="value">已用 ${pct}%</span>${reset?`<span class="reset">${esc(reset)}</span>`:""}${tok?`<span class="wtok">本期 ${esc(tok)}</span>`:""}</div>`;}
+function quotaExtra(label,value,detail=""){return`<div class="quota-metric"><span class="label">${esc(label)}</span><span class="value">${esc(value)}</span>${detail?`<span class="reset">${esc(detail)}</span>`:""}</div>`;}
 function renderQuota(){
   const q=aggregateQuota(last.nodes||[]);
   // 每个 AI 只出它真实存在的额度窗口：Claude=5h+周，Codex=周，Cursor=月（按月计费）。
   // 「本月 Token」是用量不是额度，排在额度之后。
-  const toolRows=q.tools.map(t=>{const metrics=quotaMetric("5h 配额",t.h5)+quotaMetric("周配额",t.week)+quotaMetric("月配额",t.month)+(t.hasMonth?`<div class="quota-metric"><span class="label">本月 Token</span><span class="value">${formatTokens(t.monthTokens)||0}</span></div>`:"");return`<div class="quota-tool" style="--accent:${toolAccent(t.id)}"><div class="quota-tool-head">${esc(t.name||t.id)}</div><div class="quota-metrics">${metrics}</div></div>`;}).join("");
+  const toolRows=q.tools.map(t=>{const expiry=t.resetCreditsExpireAt>0?`有效期 ${formatResetDate(t.resetCreditsExpireAt)}`:"";const metrics=quotaMetric("5h 配额",t.h5)+quotaMetric("周配额",t.week)+quotaMetric("月配额",t.month)+(t.promotionalCredit!==null?quotaExtra("Promotional credit",t.promotionalCredit):"")+(t.resetCredits!==null?quotaExtra("重置卡",`${t.resetCredits} 次`,expiry):"")+(t.hasMonth?`<div class="quota-metric"><span class="label">本月 Token</span><span class="value">${formatTokens(t.monthTokens)||0}</span></div>`:"");return`<div class="quota-tool" style="--accent:${toolAccent(t.id)}"><div class="quota-tool-head">${esc(t.name||t.id)}</div><div class="quota-metrics">${metrics}</div></div>`;}).join("");
   const tools=toolRows?`<div class="quota-list">${toolRows}</div>`:"";
   const blocks=q.blocked.length?`<div class="quota-blocks"><h4>当前阻断</h4>${q.blocked.map(b=>`<div class="quota-block"><span class="name">${esc(b.name)}</span><span class="device">${esc(b.device)}</span><span class="reason">${esc(formatQuotaRow(b.quota,Date.now()))}</span></div>`).join("")}</div>`:"";
   $("quota").innerHTML=tools+blocks||`<div class="empty">还没有配额或本月 Token 数据。</div>`;

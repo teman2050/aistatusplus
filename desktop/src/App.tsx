@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef } from "react";
 import type { CSSProperties, MouseEvent as ReactMouseEvent } from "react";
 import { LogicalSize } from "@tauri-apps/api/dpi";
 import { currentMonitor, getCurrentWindow } from "@tauri-apps/api/window";
+import appPackage from "../package.json";
 import { FullBoard } from "./components/FullBoard";
 import { QuotaIcon } from "./components/QuotaIcon";
 import { QuotaWarningIcon } from "./components/QuotaWarningIcon";
@@ -20,7 +21,10 @@ const DIAG_TOGGLE_COMPACT = import.meta.env.VITE_DIAG_TOGGLE_COMPACT === "1";
 const IN_TAURI = "__TAURI_INTERNALS__" in window;
 const IS_WINDOWS = navigator.userAgent.includes("Windows");
 const WINDOWS_WIDGET_WIDTH = 260;
-const WINDOWS_FULL_WIDGET_WIDTH = 260;
+// Full mode has five quota columns. Keeping it at the 260px normal-mode width forces the
+// countdown/reset and window-token columns to overlap on Windows text scaling, so only the
+// complete view gets a small width allowance while compact/normal stay unchanged.
+const WINDOWS_FULL_WIDGET_WIDTH = 304;
 const LEGACY_WIDGET_WIDTH = 360;
 const WIDGET_WIDTH = IS_WINDOWS ? WINDOWS_WIDGET_WIDTH : LEGACY_WIDGET_WIDTH;
 const MIN_WIDGET_HEIGHT = 56;
@@ -118,7 +122,7 @@ export default function App() {
       : cfg.view_mode;
   const compact = mode === "compact";
   const full = mode === "full";
-  // All Windows modes use the same narrow width; the complete view's grid is sized to fit it.
+  // Normal/compact keep the narrow width; full mode reserves enough room for every quota field.
   const targetWidth = IS_WINDOWS && full ? WINDOWS_FULL_WIDGET_WIDTH : WIDGET_WIDTH;
   // Only the full view reads the aggregate, so the relay poll idles in the other two.
   const nodes = useNodes(full && (IN_TAURI || USE_MOCK));
@@ -367,24 +371,25 @@ export default function App() {
       onDoubleClick={onBoardDoubleClick}
     >
       <div ref={contentRef} className="board-content">
-        {/* no title bar when compact, to stay minimal; the title lives only in the menu-bar panel */}
-        {!compact && (
-          <header className="board-header">
+        <header className={compact ? "board-header compact-bar" : "board-header"}>
+          {!compact ? (
             <span
               className="board-title"
               title={t("mode_hint")}
               onClick={onTitleClick}
               onDoubleClick={(e) => e.stopPropagation()}
             >
-              AIStatus+
+              AIStatus+ <span className="board-version">v{appPackage.version}</span>
             </span>
-            {full && (
-              <span className="board-head-meta">
-                {t("mode_full")} · {nodes.nodes.length} {t("machines")}
-              </span>
-            )}
-          </header>
-        )}
+          ) : (
+            <span className="board-version compact-version">v{appPackage.version}</span>
+          )}
+          {full && (
+            <span className="board-head-meta">
+              {t("mode_full")} · {nodes.nodes.length} {t("machines")}
+            </span>
+          )}
+        </header>
         {full && <FullBoard state={nodes} toolsEnabled={cfg.tools_enabled} />}
         {!full && connected.map((tool) => {
           const toolTasks = tasks.filter((t) => t.tool_id === tool.tool_id);

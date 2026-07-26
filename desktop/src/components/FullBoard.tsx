@@ -3,7 +3,10 @@ import {
   aggregateQuota,
   aggregateUsage,
   blockedQuotaDisplay,
+  claudeCalibrationReady,
+  claudeCalibrationTitle,
   formatBlockedQuota,
+  formatInferredReset,
   formatUsageTokens,
   formatWindowCountdown,
   nodeToolGroups,
@@ -12,7 +15,11 @@ import {
 import type { QuotaEntry, QuotaWindow, QuotaWindowKey } from "../core/aggregate";
 import { t } from "../core/i18n";
 import { toolAccent } from "../core/status";
-import { residentToolIds } from "../core/tools";
+import {
+  isEquivalentUsageTool,
+  residentToolIds,
+  residentUsageToolIds,
+} from "../core/tools";
 import type { NodesState } from "../core/useNodes";
 import type { NodeSnapshot } from "../core/types";
 import { ToolSection } from "./ToolSection";
@@ -34,15 +41,16 @@ function gaugeState(remaining: number): string {
 
 const QUOTA_WINDOW_ORDER: QuotaWindowKey[] = ["h5", "weekly", "month"];
 const EXPECTED_QUOTA_WINDOWS: Record<string, QuotaWindowKey[]> = {
-  claude_code: ["h5", "weekly"],
+  claude_code: ["h5"],
   codex: ["weekly"],
   cursor: ["month"],
 };
 
 /**
- * Known plans keep their real rows visible even before a browser has supplied a reading.
- * A missing window renders as “暂无数据”, never as a made-up 0%/100% value. Extra real windows
- * (for example Codex 5h returning later) are added automatically in the normal order.
+ * Known primary windows stay visible before a browser has supplied a reading. Optional windows
+ * (Claude weekly, for example) appear only when real data or a matching block is present, so an
+ * unavailable plan is not shown as a permanent no-data row. Extra real windows are added
+ * automatically in the normal order.
  */
 function quotaDisplayWindows(entry: QuotaEntry): Array<{
   key: QuotaWindowKey;
@@ -75,6 +83,7 @@ function QuotaRows({ entry }: { entry: QuotaEntry }) {
           <div className="full-quota-metric">
             <span className="full-quota-none">{t("no_data")}</span>
           </div>
+          <QuotaExtras entry={entry} />
         </div>
       </div>
     );
@@ -130,8 +139,35 @@ function QuotaRows({ entry }: { entry: QuotaEntry }) {
             </div>
           );
         })}
+        <QuotaExtras entry={entry} />
       </div>
     </div>
+  );
+}
+
+function QuotaExtras({ entry }: { entry: QuotaEntry }) {
+  const expiry =
+    entry.resetCreditsExpireAt && entry.resetCreditsExpireAt > 0
+      ? formatWindowCountdown(entry.resetCreditsExpireAt)
+      : "";
+  return (
+    <>
+      {entry.promotionalCredit !== undefined && (
+        <div className="full-quota-extra">
+          <span className="full-quota-extra-label">{t("q_promotional_credit")}</span>
+          <span className="full-quota-extra-value">{entry.promotionalCredit}</span>
+        </div>
+      )}
+      {entry.resetCredits !== undefined && (
+        <div className="full-quota-extra">
+          <span className="full-quota-extra-label">{t("q_reset_credits")}</span>
+          <span className="full-quota-extra-value">{entry.resetCredits}</span>
+          <span className="full-quota-extra-expiry">
+            {t("q_valid_until")} {expiry || t("no_data")}
+          </span>
+        </div>
+      )}
+    </>
   );
 }
 
@@ -241,15 +277,27 @@ export function FullBoard({
   const { nodes, error } = state;
   // Quota and tokens are resident values, so both blocks list the same fixed set of AIs every
   // time. Rows must not appear and vanish with whatever happens to be running.
-  const seen = new Set<string>();
+  const quotaSeen = new Set<string>();
+  const usageSeen = new Set<string>();
   for (const node of nodes) {
-    for (const tool of node.tools ?? []) seen.add(tool.tool_id);
-    for (const id of Object.keys(node.quota_usage ?? {})) seen.add(id);
-    for (const entry of node.usage?.tools ?? []) seen.add(entry.id);
+    for (const tool of node.tools ?? []) {
+      quotaSeen.add(tool.tool_id);
+      usageSeen.add(tool.tool_id);
+    }
+    for (const id of Object.keys(node.quota_usage ?? {})) quotaSeen.add(id);
+    for (const entry of node.usage?.tools ?? []) usageSeen.add(entry.id);
   }
-  const toolIds = residentToolIds(toolsEnabled, seen);
+  const toolIds = residentToolIds(toolsEnabled, quotaSeen);
+  const usageToolIds = residentUsageToolIds(toolsEnabled, usageSeen);
   const quota = aggregateQuota(nodes, Date.now(), toolIds);
-  const usage = aggregateUsage(nodes, toolIds);
+  const usage = aggregateUsage(nodes, usageToolIds);
+  const equivalentDay = usage.tools.some(
+    (entry) => isEquivalentUsageTool(entry.id) && entry.day > 0,
+  );
+  const equivalentMonth = usage.tools.some(
+    (entry) => isEquivalentUsageTool(entry.id) && entry.month > 0,
+  );
+  const calibrationReady = claudeCalibrationReady(usage.calibration);
 
   return (
     <>
@@ -277,23 +325,46 @@ export function FullBoard({
         <div className="full-sec-head">
           <span className="full-sec-title">{t("sec_tokens")}</span>
           <span className="full-sec-meta">
-            {t("usage_today")} <b>{formatUsageTokens(usage.day)}</b>
+            {t("usage_today")} <b>{equivalentDay ? "≈" : ""}{formatUsageTokens(usage.day)}</b>
             <span className="full-sec-sep">·</span>
-            {t("usage_month")} <b>{formatUsageTokens(usage.month)}</b>
+            {t("usage_month")} <b>{equivalentMonth ? "≈" : ""}{formatUsageTokens(usage.month)}</b>
           </span>
+        </div>
+        <div
+          className="full-use-resets"
+          title="Claude 配额 reset：根据约 5 分钟一次的额度水位变化推断；↺ 表示最近观察到的 reset"
+        >
+          <span>RESET</span>
+          <span>5h <b>{formatInferredReset(usage.quotaResets.h5)}</b></span>
+          <span>周 <b>{formatInferredReset(usage.quotaResets.week)}</b></span>
+          <span>月 <b>{formatInferredReset(usage.quotaResets.month)}</b></span>
         </div>
         {usage.tools.map((u) => {
           const style = { "--accent": toolAccent(u.id) } as CSSProperties;
+          const equivalent = isEquivalentUsageTool(u.id);
           // Any real usage keeps at least a sliver of bar, so a small spender never reads as 0.
           const share =
             usage.month > 0 && u.month > 0 ? Math.max(1, (u.month / usage.month) * 100) : 0;
           return (
-            <div className="full-use-row" style={style} key={u.id}>
+            <div
+              className="full-use-row"
+              style={style}
+              key={u.id}
+              title={
+                equivalent
+                  ? claudeCalibrationTitle(usage.calibration)
+                  : undefined
+              }
+            >
               <span className="full-use-name">{u.name}</span>
               <span className="full-gauge">
                 <span className="full-gauge-fill accent" style={{ width: `${share}%` }} />
               </span>
-              <span className="full-use-total">{formatUsageTokens(u.month)}</span>
+              <span className="full-use-total">
+                {equivalent && !calibrationReady
+                  ? "待标定"
+                  : `${equivalent && u.month > 0 ? "≈" : ""}${formatUsageTokens(u.month)}`}
+              </span>
             </div>
           );
         })}

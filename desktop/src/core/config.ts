@@ -10,6 +10,7 @@ import { setLang } from "./i18n";
  * Clicking the AIStatus+ title cycles them in this order.
  */
 export type ViewMode = "normal" | "compact" | "full";
+export type FloatingSurface = "classic" | "hud";
 
 export const VIEW_MODES: ViewMode[] = ["normal", "compact", "full"];
 
@@ -21,6 +22,7 @@ export function nextViewMode(mode: ViewMode): ViewMode {
 export interface AppConfig {
   theme: "dark" | "light";
   floating_visible: boolean;
+  floating_surface: FloatingSurface; // which floating desktop UI is active
   opacity: number; // 0.6 ~ 1.0, applies to the floating widget only
   always_on_top: boolean;
   tools_enabled: Record<string, boolean>;
@@ -44,6 +46,7 @@ export interface AppConfig {
 export const DEFAULT_CONFIG: AppConfig = {
   theme: "dark",
   floating_visible: true,
+  floating_surface: "classic",
   opacity: 0.95,
   always_on_top: true,
   tools_enabled: { claude_code: true, codex: true, cursor: true },

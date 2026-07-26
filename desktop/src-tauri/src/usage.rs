@@ -34,6 +34,33 @@ struct Mark {
     seen: u64, // epoch 秒，用来清理早就结束的会话
 }
 
+#[derive(Default, Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct QuotaResetRecord {
+    /// First history sample after the most recently observed percentage drop, epoch milliseconds.
+    pub last: i64,
+    /// Inferred next reset for the active window, epoch milliseconds; zero means unknown.
+    pub next: i64,
+}
+
+#[derive(Default, Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct ClaudeQuotaResets {
+    pub h5: QuotaResetRecord,
+    pub week: QuotaResetRecord,
+    pub month: QuotaResetRecord,
+}
+
+#[derive(Default, Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct ClaudeEquivalentCalibration {
+    /// ISO week used as the source, for example "2026-W29".
+    pub source_week: String,
+    /// Real transcript tokens observed in that source week.
+    pub tokens: u64,
+    /// Sum of positive shared five-hour quota movements in that same week.
+    pub percent: f64,
+    /// `tokens / percent`; zero means the source week was incomplete or unusable.
+    pub tokens_per_percent: f64,
+}
+
 #[derive(Default, Serialize, Deserialize, Clone, Debug)]
 pub struct Usage {
     day: String,   // "2026-07-15"
@@ -48,6 +75,12 @@ pub struct Usage {
     month_model_tokens: HashMap<String, HashMap<String, u64>>, // tool_id -> model_id -> 本月
     #[serde(default)]
     marks: HashMap<String, Mark>, // "tool|session" -> 会话累计水位
+    #[serde(default)]
+    claude_quota_resets: ClaudeQuotaResets,
+    #[serde(default)]
+    claude_equivalent_calibration: ClaudeEquivalentCalibration,
+    #[serde(default)]
+    claude_equivalent_version: u8,
 
     #[serde(skip)]
     dir: Option<PathBuf>, // None = 纯内存（测试/未 attach），不落盘
@@ -123,6 +156,18 @@ impl Usage {
             .and_then(|s| serde_json::from_str::<Usage>(&s).ok())
             .unwrap_or_default();
         u.dir = Some(dir.to_path_buf());
+        // v1 used a fixed 10k-token-per-percent guess. It has no factual basis and must never be
+        // mixed with v2's previous-week calibration, so discard only those two derived rows once.
+        if u.claude_equivalent_version < 2 {
+            for id in ["claude_design", "claude_chat"] {
+                u.day_tokens.remove(id);
+                u.month_tokens.remove(id);
+                u.day_model_tokens.remove(id);
+                u.month_model_tokens.remove(id);
+            }
+            u.claude_equivalent_version = 2;
+            u.dirty = true;
+        }
         u.roll();
         u
     }
@@ -232,6 +277,52 @@ impl Usage {
         self.dirty = true;
     }
 
+    /// Add a provider-derived increment to the natural-day/month ledger.
+    ///
+    /// Unlike `record_model`, this value is already an increment rather than a cumulative
+    /// session watermark. The timestamp decides which current bucket receives it, so a quota
+    /// sample observed just after midnight is not silently charged to the wrong day.
+    pub fn add_external_at(&mut self, tool_id: &str, delta: u64, ts_ms: i64) {
+        if delta == 0 {
+            return;
+        }
+        self.roll();
+        let (event_day, event_month) = local_day_month(ts_ms);
+        let mut changed = false;
+        if event_month == self.month {
+            *self.month_tokens.entry(tool_id.to_string()).or_default() += delta;
+            changed = true;
+        }
+        if event_day == self.day {
+            *self.day_tokens.entry(tool_id.to_string()).or_default() += delta;
+            changed = true;
+        }
+        if changed {
+            self.dirty = true;
+        }
+    }
+
+    pub fn set_claude_quota_resets(&mut self, resets: ClaudeQuotaResets) -> bool {
+        if self.claude_quota_resets == resets {
+            return false;
+        }
+        self.claude_quota_resets = resets;
+        self.dirty = true;
+        true
+    }
+
+    pub fn set_claude_equivalent_calibration(
+        &mut self,
+        calibration: ClaudeEquivalentCalibration,
+    ) -> bool {
+        if self.claude_equivalent_calibration == calibration {
+            return false;
+        }
+        self.claude_equivalent_calibration = calibration;
+        self.dirty = true;
+        true
+    }
+
     /// 把一批 Cursor 用量事件折进台账。events 是 cursor.com/api/dashboard/get-filtered-usage-events
     /// 返回的按次记录，每条的 token = input+output+cacheRead+cacheWrite（与网页 Tokens 列一致，
     /// 已用真实数据核对：33167+638+52992=86797≈网页的 8.7万）。按事件时间戳的本地日期归日。
@@ -309,6 +400,8 @@ impl Usage {
             "day": self.day,
             "month": self.month,
             "tools": tools,
+            "quota_resets": self.claude_quota_resets,
+            "claude_equivalent_calibration": self.claude_equivalent_calibration,
         })
     }
 
@@ -331,6 +424,13 @@ impl Usage {
         }
         self.dirty = false;
         self.last_save = Some(Instant::now());
+    }
+
+    /// Persist immediately when a separate watermark file is about to advance. This keeps the
+    /// ledger and that watermark crash-consistent instead of losing a throttled final delta.
+    pub fn flush(&mut self) {
+        self.last_save = None;
+        self.maybe_save();
     }
 }
 
@@ -386,6 +486,25 @@ mod tests {
         ]);
         assert_eq!(day_of(&u, "cursor"), 86_797 + 178_940);
         assert_eq!(u.month_tokens["cursor"], 86_797 + 178_940);
+    }
+
+    #[test]
+    fn external_equivalent_tokens_add_to_today_and_month_without_a_watermark() {
+        let mut u = mem();
+        u.add_external_at("claude_design", 20_000, today_noon_ms());
+        u.add_external_at("claude_design", 10_000, today_noon_ms());
+        u.add_external_at("claude_chat", 5_000, today_noon_ms());
+        assert_eq!(day_of(&u, "claude_design"), 30_000);
+        assert_eq!(u.month_tokens["claude_design"], 30_000);
+        assert_eq!(day_of(&u, "claude_chat"), 5_000);
+    }
+
+    #[test]
+    fn external_equivalent_tokens_ignore_an_old_month_sample() {
+        let mut u = mem();
+        u.add_external_at("claude_design", 999_000, prev_month_ms());
+        assert_eq!(day_of(&u, "claude_design"), 0);
+        assert!(!u.month_tokens.contains_key("claude_design"));
     }
 
     #[test]
@@ -497,6 +616,90 @@ mod tests {
         assert_eq!(tools[0]["d"], 50);
         assert_eq!(tools[1]["id"], "codex");
         assert_eq!(tools[1]["d"], 800);
+    }
+
+    #[test]
+    fn snapshot_carries_inferred_claude_reset_records() {
+        let mut u = mem();
+        let resets = ClaudeQuotaResets {
+            h5: QuotaResetRecord {
+                last: 100,
+                next: 200,
+            },
+            week: QuotaResetRecord {
+                last: 300,
+                next: 400,
+            },
+            month: QuotaResetRecord {
+                last: 500,
+                next: 600,
+            },
+        };
+        assert!(u.set_claude_quota_resets(resets.clone()));
+        assert!(!u.set_claude_quota_resets(resets));
+        let snapshot = u.snapshot();
+        assert_eq!(snapshot["quota_resets"]["h5"]["last"], 100);
+        assert_eq!(snapshot["quota_resets"]["week"]["next"], 400);
+        assert_eq!(snapshot["quota_resets"]["month"]["next"], 600);
+    }
+
+    #[test]
+    fn snapshot_carries_previous_week_claude_calibration() {
+        let mut u = mem();
+        let calibration = ClaudeEquivalentCalibration {
+            source_week: "2026-W29".to_string(),
+            tokens: 2_400_000,
+            percent: 80.0,
+            tokens_per_percent: 30_000.0,
+        };
+        assert!(u.set_claude_equivalent_calibration(calibration.clone()));
+        assert!(!u.set_claude_equivalent_calibration(calibration));
+        let snapshot = u.snapshot();
+        assert_eq!(
+            snapshot["claude_equivalent_calibration"]["source_week"],
+            "2026-W29"
+        );
+        assert_eq!(
+            snapshot["claude_equivalent_calibration"]["tokens_per_percent"],
+            30_000.0
+        );
+    }
+
+    #[test]
+    fn load_discards_fixed_rate_equivalent_rows_only_once() {
+        let dir = std::env::temp_dir().join(format!(
+            "aisp-usage-equivalent-migration-{}",
+            now_secs()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let (day, month) = today();
+        let old = serde_json::json!({
+            "day": day,
+            "month": month,
+            "day_tokens": {
+                "claude_code": 7,
+                "claude_design": 10_000,
+                "claude_chat": 20_000
+            },
+            "month_tokens": {
+                "claude_code": 9,
+                "claude_design": 30_000,
+                "claude_chat": 40_000
+            }
+        });
+        fs::write(usage_path(&dir), serde_json::to_string(&old).unwrap()).unwrap();
+
+        let mut loaded = Usage::load(&dir);
+        assert_eq!(loaded.claude_equivalent_version, 2);
+        assert_eq!(loaded.day_tokens.get("claude_code"), Some(&7));
+        assert!(!loaded.day_tokens.contains_key("claude_design"));
+        assert!(!loaded.month_tokens.contains_key("claude_chat"));
+
+        loaded.add_external_at("claude_design", 123, today_noon_ms());
+        loaded.flush();
+        let reloaded = Usage::load(&dir);
+        assert_eq!(reloaded.day_tokens.get("claude_design"), Some(&123));
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

@@ -14,7 +14,14 @@ import {
   toolAccent,
 } from "./status";
 import { compareToolIds, toolName } from "./tools";
-import type { NodeSnapshot, TaskInfo, ToolInfo } from "./types";
+import type {
+  ClaudeEquivalentCalibration,
+  ClaudeQuotaResets,
+  NodeSnapshot,
+  QuotaResetRecord,
+  TaskInfo,
+  ToolInfo,
+} from "./types";
 
 export type QuotaWindowKey = "h5" | "weekly" | "month";
 
@@ -31,6 +38,9 @@ export interface QuotaEntry {
   accent: string;
   windows: QuotaWindow[]; // only windows that still have data and haven't reset yet
   blocked?: { hint: string; reset: number; weekly: boolean };
+  promotionalCredit?: string;
+  resetCredits?: number;
+  resetCreditsExpireAt?: number;
 }
 
 export interface BlockedQuotaDisplay {
@@ -83,6 +93,69 @@ export interface UsageTotals {
   day: number;
   month: number;
   tools: UsageEntry[]; // fixed provider order, matching quota and status rows
+  quotaResets: ClaudeQuotaResets;
+  calibration: ClaudeEquivalentCalibration;
+}
+
+function emptyResetRecord(): QuotaResetRecord {
+  return { last: 0, next: 0 };
+}
+
+function emptyClaudeQuotaResets(): ClaudeQuotaResets {
+  return {
+    h5: emptyResetRecord(),
+    week: emptyResetRecord(),
+    month: emptyResetRecord(),
+  };
+}
+
+function emptyClaudeCalibration(): ClaudeEquivalentCalibration {
+  return {
+    source_week: "",
+    tokens: 0,
+    percent: 0,
+    tokens_per_percent: 0,
+  };
+}
+
+export function claudeCalibrationReady(
+  calibration: ClaudeEquivalentCalibration,
+): boolean {
+  return (
+    calibration.source_week.length > 0 &&
+    Number.isFinite(calibration.tokens_per_percent) &&
+    calibration.tokens_per_percent > 0 &&
+    Number.isFinite(calibration.percent) &&
+    calibration.percent > 0 &&
+    calibration.tokens > 0
+  );
+}
+
+export function claudeCalibrationTitle(
+  calibration: ClaudeEquivalentCalibration,
+): string {
+  if (!claudeCalibrationReady(calibration)) {
+    return "等效 Token：等待上一完整周的真实 Token 与额度百分点样本";
+  }
+  return `等效 Token：按 ${calibration.source_week} 的 ${formatUsageTokens(calibration.tokens)} ÷ ${calibration.percent.toFixed(1)}% 动态换算（1% ≈ ${formatUsageTokens(calibration.tokens_per_percent)}）`;
+}
+
+export function formatInferredReset(
+  record: QuotaResetRecord,
+  now: number = Date.now(),
+): string {
+  const value = record.next > now ? record.next : record.last;
+  if (!Number.isFinite(value) || value <= 0) return "—";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "—";
+  const current = new Date(now);
+  const sameDay =
+    date.getFullYear() === current.getFullYear() &&
+    date.getMonth() === current.getMonth() &&
+    date.getDate() === current.getDate();
+  const time = `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
+  const text = sameDay ? time : `${date.getMonth() + 1}/${date.getDate()} ${time}`;
+  return record.next > now ? text : `↺${text}`;
 }
 
 /** "session|9:30pm" / "weekly|Monday 9am" -> is this the weekly window? */
@@ -158,6 +231,7 @@ export function aggregateQuota(
       h5: { used: number; reset: number; tokens: number } | null;
       weekly: { used: number; reset: number; tokens: number } | null;
       month: { used: number; reset: number; tokens: number } | null;
+      extrasUpdatedAt: number;
     }
   >();
 
@@ -185,7 +259,17 @@ export function aggregateQuota(
       const h5Live = h5Used === 0 && h5Reset === 0 ? -1 : h5Used;
       const weekLive = weekUsed === 0 && weekReset === 0 ? -1 : weekUsed;
       const monthLive = monthUsed === 0 && monthReset === 0 ? -1 : monthUsed;
-      if (!blockedHint && h5Live < 0 && weekLive < 0 && monthLive < 0) continue;
+      const rawPromotionalCredit = usage?.promotional_credit ?? usage?.current_balance;
+      const promotionalCredit =
+        typeof rawPromotionalCredit === "string" && rawPromotionalCredit.trim()
+          ? rawPromotionalCredit.trim()
+          : undefined;
+      const resetCredits =
+        typeof usage?.reset_credits === "number" && Number.isFinite(usage.reset_credits)
+          ? Math.max(0, Math.floor(usage.reset_credits))
+          : undefined;
+      const hasExtras = promotionalCredit !== undefined || resetCredits !== undefined;
+      if (!blockedHint && h5Live < 0 && weekLive < 0 && monthLive < 0 && !hasExtras) continue;
 
       let slot = byTool.get(toolId);
       if (!slot) {
@@ -199,6 +283,7 @@ export function aggregateQuota(
           h5: null,
           weekly: null,
           month: null,
+          extrasUpdatedAt: -1,
         };
         byTool.set(toolId, slot);
       }
@@ -215,6 +300,13 @@ export function aggregateQuota(
         { used: monthLive, reset: monthReset, tokens: usage?.month_tokens ?? 0 },
         slot.month,
       );
+      const extrasUpdatedAt = usage?.extras_updated_at ?? 0;
+      if (hasExtras && extrasUpdatedAt >= slot.extrasUpdatedAt) {
+        slot.extrasUpdatedAt = extrasUpdatedAt;
+        slot.entry.promotionalCredit = promotionalCredit;
+        slot.entry.resetCredits = resetCredits;
+        slot.entry.resetCreditsExpireAt = usage?.reset_credits_expire_at ?? 0;
+      }
 
       if (blockedHint) {
         const weekly = quotaIsWeekly(blockedHint);
@@ -242,7 +334,14 @@ export function aggregateQuota(
     if (month && quotaWindowVisible(month.used, month.reset, now)) {
       windows.push({ key: "month", used: month.used, reset: month.reset, tokens: month.tokens });
     }
-    if (windows.length === 0 && !entry.blocked) continue;
+    if (
+      windows.length === 0 &&
+      !entry.blocked &&
+      entry.promotionalCredit === undefined &&
+      entry.resetCredits === undefined
+    ) {
+      continue;
+    }
     built.set(id, { ...entry, windows });
   }
 
@@ -270,6 +369,8 @@ export function aggregateUsage(nodes: NodeSnapshot[], toolIds?: string[]): Usage
   const byTool = new Map<string, UsageEntry>();
   let day = 0;
   let month = 0;
+  const quotaResets = emptyClaudeQuotaResets();
+  let calibration = emptyClaudeCalibration();
 
   const slotFor = (id: string, name?: string): UsageEntry => {
     const cur = byTool.get(id);
@@ -295,6 +396,29 @@ export function aggregateUsage(nodes: NodeSnapshot[], toolIds?: string[]): Usage
       day += entry.d || 0;
       month += entry.m || 0;
     }
+    const incomingResets = node.usage?.quota_resets;
+    if (incomingResets) {
+      for (const key of ["h5", "week", "month"] as const) {
+        quotaResets[key].last = Math.max(
+          quotaResets[key].last,
+          incomingResets[key]?.last || 0,
+        );
+        quotaResets[key].next = Math.max(
+          quotaResets[key].next,
+          incomingResets[key]?.next || 0,
+        );
+      }
+    }
+    const incomingCalibration = node.usage?.claude_equivalent_calibration;
+    if (
+      incomingCalibration &&
+      (incomingCalibration.source_week > calibration.source_week ||
+        (incomingCalibration.source_week === calibration.source_week &&
+          claudeCalibrationReady(incomingCalibration) &&
+          !claudeCalibrationReady(calibration)))
+    ) {
+      calibration = { ...incomingCalibration };
+    }
   }
   for (const id of toolIds ?? []) slotFor(id);
 
@@ -302,7 +426,7 @@ export function aggregateUsage(nodes: NodeSnapshot[], toolIds?: string[]): Usage
     ? [...byTool.values()].filter((t) => toolIds.includes(t.id))
     : [...byTool.values()];
   const tools = wanted.sort((a, b) => compareToolIds(a.id, b.id));
-  return { day, month, tools };
+  return { day, month, tools, quotaResets, calibration };
 }
 
 /** Tools of one node, in the order the full view shows them, with tasks attached. */

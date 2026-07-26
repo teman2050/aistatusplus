@@ -94,7 +94,7 @@ fn watched_matches_process(watched: &Watched, exe_name: &str, image_path: Option
 }
 
 #[cfg(windows)]
-fn process_image_path(process_id: u32) -> Option<String> {
+pub(crate) fn process_image_path(process_id: u32) -> Option<String> {
     unsafe {
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, process_id);
         if handle.is_null() {

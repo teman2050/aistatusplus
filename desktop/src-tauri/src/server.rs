@@ -151,6 +151,12 @@ fn handle(req: &mut Request, store: &Arc<Mutex<Store>>) -> Resp {
                 session: Option<Win>,
                 #[serde(default)]
                 weekly: Option<Win>,
+                #[serde(
+                    default,
+                    rename = "promotionalCredit",
+                    alias = "currentBalance"
+                )]
+                promotional_credit: Option<String>,
             }
             // RFC3339 → epoch 秒（前端本地化重置时间用；解析不了给 0）
             let epoch = |w: &Option<Win>| -> (f64, i64) {
@@ -169,6 +175,26 @@ fn handle(req: &mut Request, store: &Arc<Mutex<Store>>) -> Resp {
             };
             match serde_json::from_str::<Payload>(&body) {
                 Ok(p) => {
+                    if p.session.is_none()
+                        && p.weekly.is_none()
+                        && p.promotional_credit.is_none()
+                    {
+                        return json_response(
+                            400,
+                            r#"{"ok":false,"error":"no Claude usage data"}"#.to_string(),
+                        );
+                    }
+                    if p
+                        .session
+                        .iter()
+                        .chain(p.weekly.iter())
+                        .any(|window| !(0.0..=100.0).contains(&window.percent))
+                    {
+                        return json_response(
+                            400,
+                            r#"{"ok":false,"error":"invalid percent"}"#.to_string(),
+                        );
+                    }
                     let mut s = store.lock().unwrap();
                     // 只覆盖【这次真的报了】的窗口，其余原样保留。
                     // claude.ai 的 usage 响应不是每次都带 weekly（limits[] 里就没有 weekly 组），
@@ -188,7 +214,101 @@ fn handle(req: &mut Request, store: &Arc<Mutex<Store>>) -> Resp {
                         q.week_used = used;
                         q.week_reset = reset;
                     }
+                    if let Some(credit) = p.promotional_credit {
+                        let credit = credit.trim();
+                        if credit.is_empty()
+                            || credit.len() > 32
+                            || credit.chars().any(char::is_control)
+                        {
+                            return json_response(
+                                400,
+                                r#"{"ok":false,"error":"invalid promotional credit"}"#.to_string(),
+                            );
+                        }
+                        q.promotional_credit = Some(credit.to_string());
+                        q.extras_updated_at = chrono::Utc::now().timestamp();
+                    }
                     s.set_quota_usage("claude_code", Some(q));
+                    json_response(200, r#"{"ok":true}"#.to_string())
+                }
+                Err(e) => json_response(
+                    400,
+                    serde_json::json!({"ok": false, "error": e.to_string()}).to_string(),
+                ),
+            }
+        }
+        // ChatGPT 账号级配额：油猴脚本从 chatgpt.com/backend-api/wham/usage 获取。
+        // 这份读数覆盖本机、云任务和其他电脑，因此标记为 authoritative；Codex rollout
+        // watcher 仍可在首次同步前兜底，但不能再把这份全账号快照压回本机旧值。
+        (Method::Post, "/api/chatgpt-usage") => {
+            let mut body = String::new();
+            if req.as_reader().read_to_string(&mut body).is_err() {
+                return json_response(400, r#"{"ok":false,"error":"unreadable body"}"#.to_string());
+            }
+            #[derive(serde::Deserialize)]
+            struct Win {
+                percent: f64,
+                #[serde(default, rename = "resetsAt")]
+                resets_at: Option<String>,
+            }
+            #[derive(serde::Deserialize)]
+            struct Payload {
+                #[serde(default)]
+                weekly: Option<Win>,
+                #[serde(default, rename = "resetCredits")]
+                reset_credits: Option<u32>,
+                #[serde(default, rename = "resetCreditsExpireAt")]
+                reset_credits_expire_at: Option<String>,
+            }
+            let epoch = |w: &Win| {
+                w.resets_at
+                    .as_deref()
+                    .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+                    .map(|value| value.timestamp())
+                    .unwrap_or(0)
+            };
+            match serde_json::from_str::<Payload>(&body) {
+                Ok(p) => {
+                    if p.weekly.is_none() && p.reset_credits.is_none() {
+                        return json_response(
+                            400,
+                            r#"{"ok":false,"error":"no ChatGPT usage data"}"#.to_string(),
+                        );
+                    }
+                    if p
+                        .weekly
+                        .as_ref()
+                        .is_some_and(|weekly| !(0.0..=100.0).contains(&weekly.percent))
+                    {
+                        return json_response(
+                            400,
+                            r#"{"ok":false,"error":"invalid percent"}"#.to_string(),
+                        );
+                    }
+                    let mut s = store.lock().unwrap();
+                    let mut q = s.quota_usage_for("codex").unwrap_or_default();
+                    if let Some(weekly) = p.weekly {
+                        q.week_used = weekly.percent;
+                        q.week_reset = epoch(&weekly);
+                        q.authoritative = true;
+                    }
+                    if let Some(reset_credits) = p.reset_credits {
+                        if reset_credits > 10_000 {
+                            return json_response(
+                                400,
+                                r#"{"ok":false,"error":"invalid reset credits"}"#.to_string(),
+                            );
+                        }
+                        q.reset_credits = Some(reset_credits);
+                        q.reset_credits_expire_at = p
+                            .reset_credits_expire_at
+                            .as_deref()
+                            .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+                            .map(|value| value.timestamp())
+                            .unwrap_or(0);
+                        q.extras_updated_at = chrono::Utc::now().timestamp();
+                    }
+                    s.set_quota_usage("codex", Some(q));
                     json_response(200, r#"{"ok":true}"#.to_string())
                 }
                 Err(e) => json_response(
@@ -324,7 +444,8 @@ mod tests {
 
         let body = serde_json::json!({
             "session": {"percent": 70, "resetsAt": "2026-07-15T17:49:59.862690+00:00"},
-            "weekly":  {"percent": 40, "resetsAt": "2026-07-18T16:59:59.696362+00:00"}
+            "weekly":  {"percent": 40, "resetsAt": "2026-07-18T16:59:59.696362+00:00"},
+            "promotionalCredit": "$102.30"
         })
         .to_string();
         let resp = ureq::post(&format!("http://127.0.0.1:{port}/api/claude-usage"))
@@ -339,6 +460,25 @@ mod tests {
         assert_eq!(q.h5_used, 70.0);
         assert_eq!(q.week_used, 40.0);
         assert!(q.week_reset > 1_784_000_000, "重置时刻应解析成 epoch 秒");
+        assert_eq!(q.promotional_credit.as_deref(), Some("$102.30"));
+        assert!(q.extras_updated_at > 0);
+
+        let legacy = serde_json::json!({"currentBalance": "$88.00"}).to_string();
+        let legacy_resp = ureq::post(&format!("http://127.0.0.1:{port}/api/claude-usage"))
+            .set("Content-Type", "application/json")
+            .send_string(&legacy)
+            .expect("POST legacy Claude extra");
+        assert_eq!(legacy_resp.status(), 200);
+        assert_eq!(
+            store
+                .lock()
+                .unwrap()
+                .quota_usage_for("claude_code")
+                .unwrap()
+                .promotional_credit
+                .as_deref(),
+            Some("$88.00")
+        );
     }
 
     /// 真实链路上的坑：claude.ai 的 usage 响应不是每次都带 weekly。
@@ -402,5 +542,48 @@ mod tests {
         let q = store.lock().unwrap().quota_usage_for("claude_code").unwrap();
         assert_eq!(q.week_used, 55.0);
         assert_eq!(q.h5_used, 70.0, "这次没报 session，就不该动它");
+    }
+
+    #[test]
+    fn chatgpt_web_quota_becomes_the_account_wide_authority() {
+        let store = Arc::new(Mutex::new(Store::new()));
+        let future = chrono::Utc::now() + chrono::Duration::days(5);
+        let port = start(store.clone(), &[7951, 7953, 7957]).expect("bind a test port");
+        let body = serde_json::json!({
+            "weekly": {
+                "percent": 27.5,
+                "resetsAt": future.to_rfc3339()
+            },
+            "resetCredits": 1,
+            "resetCreditsExpireAt": (future + chrono::Duration::days(7)).to_rfc3339()
+        })
+        .to_string();
+        let resp = ureq::post(&format!("http://127.0.0.1:{port}/api/chatgpt-usage"))
+            .set("Content-Type", "application/json")
+            .send_string(&body)
+            .expect("POST chatgpt-usage");
+        assert_eq!(resp.status(), 200);
+
+        let q = store.lock().unwrap().quota_usage_for("codex").unwrap();
+        assert_eq!(q.week_used, 27.5);
+        assert!(q.week_reset > chrono::Utc::now().timestamp());
+        assert!(q.authoritative);
+        assert_eq!(q.reset_credits, Some(1));
+        assert!(q.reset_credits_expire_at > q.week_reset);
+        assert!(q.extras_updated_at > 0);
+
+        store.lock().unwrap().set_quota_usage_fallback(
+            "codex",
+            crate::store::QuotaUsage {
+                week_used: 88.0,
+                week_reset: q.week_reset,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            store.lock().unwrap().quota_usage_for("codex").unwrap().week_used,
+            27.5,
+            "local rollout must not overwrite the provider-wide browser sample"
+        );
     }
 }

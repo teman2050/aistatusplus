@@ -3,28 +3,62 @@
    maintained Mac-first. Loaded after styles.css; the .win specificity wins anyway. */
 
 .board.win {
-  /* Same RGB as the chosen theme, with a light readability scrim over the configured opacity. */
-  background: color-mix(in srgb, var(--panel-bg) 55%, var(--bg));
+  --win-line: rgba(112, 156, 190, 0.16);
+  --win-line-strong: rgba(132, 177, 211, 0.24);
+  --win-card: rgba(7, 20, 32, 0.7);
+  --win-card-deep: rgba(3, 13, 23, 0.58);
+  /* A quiet blue-black shell mirrors the reference without changing theme behaviour. */
+  background:
+    radial-gradient(circle at 82% -8%, rgba(22, 69, 103, 0.24), transparent 42%),
+    color-mix(in srgb, #06111d 42%, var(--bg));
   background-clip: padding-box;
-  border: 1px solid var(--widget-edge);
-  padding: 3px 4px 0;
+  border: 1px solid var(--win-line-strong);
+  border-radius: 12px;
+  padding: 5px 6px 2px;
   font-size: 8px;
   -webkit-backdrop-filter: blur(14px);
   backdrop-filter: blur(14px);
   box-shadow:
-    0 0 0 1px var(--widget-edge),
-    0 14px 34px rgba(0, 0, 0, 0.24);
+    inset 0 1px 0 rgba(255, 255, 255, 0.025),
+    0 0 0 1px rgba(0, 0, 0, 0.42),
+    0 16px 38px rgba(0, 0, 0, 0.3);
 }
 
 .board.win.compact {
-  padding: 2px 4px 0;
+  padding: 3px 6px 1px;
 }
 
 .board.win .board-header {
+  font-size: 7px;
+  letter-spacing: 0.8px;
+  padding: 1px 2px 4px;
+  margin-bottom: 4px;
+  border-color: var(--win-line);
+}
+
+.board.win .board-title {
+  color: var(--fg);
+  font-size: 7px;
+  font-weight: 650;
+  letter-spacing: 0.2px;
+}
+
+.board.win .board-version {
+  margin-left: 3px;
   font-size: 5.8px;
-  letter-spacing: 1px;
-  padding: 0 1px 2px;
-  margin-bottom: 3px;
+  font-weight: 500;
+  color: var(--dim2);
+}
+
+.board.win .board-head-meta {
+  color: var(--dim);
+  font-size: 7px;
+  font-variant-numeric: tabular-nums;
+}
+
+.board.win .board-header.compact-bar {
+  padding: 0 1px 1px;
+  margin-bottom: 0;
 }
 
 .board.win .tool-section::before,
@@ -140,24 +174,34 @@
   font-weight: 520;
 }
 
-.board.win .quota-warn-icon,
-.panel.win .quota-warn-icon {
-  font-size: 8px;
-}
-
-.board.win .quota-warn-text {
-  font-size: 7px;
-}
-
 /* full view: same blocks as styles.css, scaled to the Windows widget's smaller type */
 .board.win.full {
+  padding: 4px 5px 5px;
+}
+
+.board.win .full-node,
+.board.win .full-sec {
+  box-sizing: border-box;
+  border: 1px solid var(--win-line);
+  border-radius: 7px;
+  background: var(--win-card);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.018);
+}
+
+.board.win .full-node {
   padding: 3px 4px 4px;
 }
 
 .board.win .full-node-head {
-  padding: 2px 5px;
-  margin-bottom: 1px;
-  border-radius: 3px;
+  gap: 4px;
+  align-items: center;
+  min-height: 11px;
+  padding: 0 2px 2px;
+  margin-bottom: 2px;
+  border: 0;
+  border-bottom: 1px solid rgba(112, 156, 190, 0.1);
+  border-radius: 0;
+  background: transparent;
 }
 
 .board.win .full-node + .full-node {
@@ -165,8 +209,9 @@
 }
 
 .board.win .full-node-name {
-  font-size: 8px;
+  font-size: 7px;
   font-weight: 560;
+  letter-spacing: 0.1px;
 }
 
 .board.win .full-node-offline {
@@ -174,8 +219,9 @@
 }
 
 .board.win .full-sec {
-  margin-top: 4px;
-  padding-top: 3px;
+  margin-top: 5px;
+  padding: 5px 5px 4px;
+  border-top: 1px solid var(--win-line);
 }
 
 .board.win .quota-warning-icon,
@@ -187,13 +233,22 @@
 
 .board.win .full-sec-head {
   gap: 4px;
-  margin-bottom: 1px;
+  align-items: center;
+  min-height: 11px;
+  margin-bottom: 2px;
+  padding: 0 2px 2px;
+  border-bottom: 1px solid rgba(112, 156, 190, 0.1);
 }
 
-.board.win .full-sec-title,
-.board.win .full-sec-meta,
-.board.win .full-sec-empty {
+.board.win .full-sec-meta {
+  font-size: 7.5px;
+}
+
+.board.win .full-sec-title {
+  color: var(--fg);
   font-size: 7px;
+  font-weight: 560;
+  letter-spacing: 0.1px;
 }
 
 .board.win .full-sec-title,
@@ -205,10 +260,16 @@
   padding: 0 3px;
 }
 
+.board.win .full-use-resets {
+  grid-template-columns: 32px repeat(3, minmax(0, 1fr));
+  column-gap: 3px;
+  padding: 2px 4px;
+  font-size: 7px;
+}
+
 .board.win .full-quota-group,
 .board.win .full-use-row {
-  padding: 1px 8px;
-  font-size: 7px;
+  font-size: 7.5px;
   line-height: 1.2;
 }
 
@@ -220,21 +281,28 @@
   display: block;
   padding-left: 10px;
   padding-right: 14px;
-  padding-top: 0;
-  padding-bottom: 0;
+  padding-top: 3px;
+  padding-bottom: 3px;
 }
 
 .board.win .full-quota-name {
   display: block;
-  margin-bottom: -1px;
-  font-weight: 560;
-  line-height: 1.05;
-  color: var(--dim);
+  margin-bottom: 2px;
+}
+
+.board.win .full-quota-group + .full-quota-group {
+  margin-top: 2px;
+  border-top: 1px solid rgba(112, 156, 190, 0.1);
 }
 
 .board.win .full-use-row {
-  grid-template-columns: 52px minmax(0, 1fr) 46px;
-  column-gap: 4px;
+  grid-template-columns: 60px minmax(0, 1fr) 46px;
+  column-gap: 5px;
+  padding: 4px 5px 4px 10px;
+}
+
+.board.win .full-use-row + .full-use-row {
+  border-top: 1px solid rgba(112, 156, 190, 0.1);
 }
 
 .board.win .full-quota-metrics {
@@ -242,19 +310,19 @@
 }
 
 .board.win .full-quota-metric {
-  /* 整行宽度可用：标签 | 剩余量条 | 剩余% | 倒计时 | 本期 token。各数字列按 ~14px 撑大字号留足，
-     不再裁切；reset/tokens 仍带 overflow:ellipsis 兜底更大字号。 */
-  grid-template-columns: 18px minmax(20px, 1fr) 31px 68px 40px;
-  column-gap: 3px;
-  min-height: 11px;
+  /* 完整视图保留全部五列：窗口 | 进度条 | 剩余% | 倒计时+到期 | 窗口 token。
+     右侧文本按 Windows 放大后的真实字宽预留空间，不靠省略号或隐藏字段解决。 */
+  grid-template-columns: 18px minmax(40px, 1fr) 31px 125px 45px;
+  column-gap: 2px;
+  min-height: 8px;
 }
 
 .board.win .full-quota-group::before,
 .board.win .full-use-row::before {
   left: 2px;
-  top: 1px;
-  bottom: 1px;
-  width: 1.5px;
+  top: 4px;
+  bottom: 4px;
+  width: 2px;
 }
 
 .board.win .full-quota-win {
@@ -262,7 +330,9 @@
 }
 
 .board.win .full-gauge {
-  height: 4px;
+  height: 5px;
+  border-color: rgba(150, 177, 198, 0.2);
+  background: rgba(150, 177, 198, 0.12);
 }
 
 .board.win .full-quota-pct {
@@ -271,12 +341,106 @@
 
 .board.win .full-quota-reset {
   min-width: 0;
-  font-size: 6.5px;
+  text-align: left;
+  overflow: hidden;
+  text-overflow: clip;
 }
 
 .board.win .full-quota-tokens {
+  display: block;
   min-width: 0;
-  font-size: 6.5px;
+  text-align: right;
+  overflow: hidden;
+  text-overflow: clip;
+}
+
+.board.win .full-quota-none {
+  grid-column: 1 / 6;
+}
+
+.board.win .full-quota-extra {
+  grid-template-columns: 42px 48px minmax(0, 1fr);
+  column-gap: 3px;
+  min-height: 9px;
+  margin-left: 4.5px;
+}
+
+.board.win.full .full-quota-extra {
+  font-family: inherit;
+  font-size: 7px;
+  font-weight: 400;
+  line-height: 1.2;
+}
+
+.board.win.full .full-quota-extra-value {
+  font-weight: 600;
+}
+
+/* Windows full-view typography contract. Token usage is the visual baseline: every repeated
+   information level uses one font/size/weight/color across tasks, quota and usage. */
+.board.win.full .tool-name,
+.board.win.full .full-quota-name,
+.board.win.full .full-use-name {
+  font-family: inherit;
+  font-size: 7px;
+  font-weight: 400;
+  line-height: 1.2;
+  letter-spacing: 0;
+  color: var(--dim);
+}
+
+.board.win.full .marquee,
+.board.win.full .idle-text,
+.board.win.full .full-sec-meta {
+  font-family: inherit;
+  font-size: 7.5px;
+  font-weight: 400;
+  line-height: 1.2;
+  color: var(--dim2);
+}
+
+.board.win.full .task-time,
+.board.win.full .task-tokens,
+.board.win.full .full-use-total {
+  font-family: inherit;
+  font-size: 7px;
+  font-weight: 600;
+  line-height: 1.2;
+  color: var(--fg);
+}
+
+.board.win.full .full-quota-reset,
+.board.win.full .full-quota-tokens {
+  font-family: inherit;
+  font-size: 7px;
+  font-weight: 400;
+  line-height: 1.2;
+  color: var(--dim2);
+}
+
+.board.win.full .full-quota-reset.restored {
+  color: var(--green);
+}
+
+/* The task area needs calmer breathing room than the intentionally compact 5h/week quota rows. */
+.board.win.full .tool-section {
+  padding-left: 10px;
+  padding-right: 4px;
+  padding-top: 4px;
+  padding-bottom: 4px;
+}
+
+.board.win.full .tool-section + .tool-section {
+  border-color: rgba(112, 156, 190, 0.1);
+}
+
+.board.win.full .tool-header {
+  padding-bottom: 1px;
+}
+
+.board.win.full .task-row {
+  min-height: 12px;
+  line-height: 12px;
 }
 
 .board.win .full-note {
@@ -390,11 +554,6 @@
   font-weight: 400;
 }
 
-.panel.win .status-dot {
-  width: 12px;
-  height: 12px;
-}
-
 .panel.win .panel-sec::after {
   left: 10px;
   right: 10px;
@@ -408,10 +567,6 @@
 .panel.win .panel-onboard-title {
   font-size: 8px;
   margin-bottom: 2px;
-}
-
-.panel.win .panel-empty {
-  font-size: 8px;
 }
 
 .panel.win .panel-onboard-hint {

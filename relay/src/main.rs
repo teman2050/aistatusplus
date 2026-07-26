@@ -129,10 +129,17 @@ fn read_body(req: &mut Request) -> Option<Value> {
     serde_json::from_str::<Value>(raw).ok()
 }
 
+/// Compatibility key for duplicate records created before registered tokens owned a node id.
+/// Display names remain presentation only; arbitrary future renames use `previous_id` below.
+fn canonical_machine_name(name: &str) -> String {
+    name.chars().filter(|c| !c.is_whitespace()).flat_map(char::to_lowercase).collect()
+}
+
 fn apply_report(
     nodes: &mut HashMap<String, Node>,
     now: u64,
     prune_ttl: u64,
+    previous_id: Option<&str>,
     body: Value,
 ) -> Result<String, &'static str> {
     let id = body
@@ -146,22 +153,25 @@ fn apply_report(
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_lowercase);
+        .map(canonical_machine_name);
     nodes.retain(|_, n| now.saturating_sub(n.ts) <= prune_ttl);
-    // A reinstalled app can arrive once with a new id. Treat the same normalized machine name as
-    // a replacement so users do not wait an hour for a duplicate offline card to be pruned.
-    if let Some(name) = incoming_name {
-        nodes.retain(|old_id, n| {
-            old_id == &id
-                || n.body
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .map(str::to_lowercase)
-                    .as_deref()
-                    != Some(name.as_str())
+    // A registered per-device token replaces its previous node even after an arbitrary rename.
+    // Compact-name matching repairs older duplicates such as "Win Home" and "winhome".
+    nodes.retain(|old_id, n| {
+        if old_id == &id {
+            return true;
+        }
+        let same_token_device = previous_id == Some(old_id.as_str());
+        let same_legacy_name = incoming_name.as_ref().is_some_and(|name| {
+            n.body
+                .get("name")
+                .and_then(Value::as_str)
+                .map(canonical_machine_name)
+                .as_deref()
+                == Some(name.as_str())
         });
-    }
+        !same_token_device && !same_legacy_name
+    });
     nodes.insert(id.clone(), Node { ts: now, body });
     Ok(id)
 }
@@ -175,6 +185,15 @@ fn build_nodes(nodes: &HashMap<String, Node>, now: u64, online_ttl: u64) -> Valu
                 Value::Object(m) => m.clone(),
                 _ => serde_json::Map::new(),
             };
+            if let Some(Value::Array(tools)) = obj.get_mut("tools") {
+                for tool in tools {
+                    if tool.get("tool_id").and_then(Value::as_str) == Some("codex") {
+                        if let Value::Object(fields) = tool {
+                            fields.insert("tool_name".to_string(), json!("ChatGPT"));
+                        }
+                    }
+                }
+            }
             obj.insert("id".to_string(), json!(id));
             obj.insert("online".to_string(), json!(online));
             obj.insert("ts".to_string(), json!(n.ts));
@@ -235,8 +254,11 @@ fn handle(req: &mut Request, st: &State, cfg: &Config) -> Resp {
             let Some(body) = read_body(req) else {
                 return json_response(400, r#"{"ok":false,"error":"bad json"}"#.to_string());
             };
+            let previous_id = token.as_deref().and_then(|value| {
+                st.tokens.lock().unwrap().get(value).map(|entry| entry.node_id.clone())
+            });
             let mut nodes = st.nodes.lock().unwrap();
-            match apply_report(&mut nodes, now, cfg.prune_ttl, body) {
+            match apply_report(&mut nodes, now, cfg.prune_ttl, previous_id.as_deref(), body) {
                 Ok(id) => {
                     if let Some(t) = token.as_deref() {
                         if let Some(e) = st.tokens.lock().unwrap().get_mut(t) {
@@ -348,8 +370,8 @@ mod tests {
     #[test]
     fn report_then_summary_roundtrips() {
         let mut nodes = HashMap::new();
-        apply_report(&mut nodes, 1000, 3600, report("pc-a", "PC-A", "RUN")).unwrap();
-        apply_report(&mut nodes, 1000, 3600, report("pc-b", "PC-B", "IDLE")).unwrap();
+        apply_report(&mut nodes, 1000, 3600, None, report("pc-a", "PC-A", "RUN")).unwrap();
+        apply_report(&mut nodes, 1000, 3600, None, report("pc-b", "PC-B", "IDLE")).unwrap();
         let v = build_nodes(&nodes, 1005, 30);
         let arr = v["nodes"].as_array().unwrap();
         assert_eq!(arr.len(), 2);
@@ -360,25 +382,41 @@ mod tests {
     #[test]
     fn stale_offline_then_pruned() {
         let mut nodes = HashMap::new();
-        apply_report(&mut nodes, 1000, 3600, report("a", "A", "RUN")).unwrap();
+        apply_report(&mut nodes, 1000, 3600, None, report("a", "A", "RUN")).unwrap();
         assert_eq!(build_nodes(&nodes, 1040, 30)["nodes"][0]["online"], false);
-        apply_report(&mut nodes, 1000 + 4000, 3600, report("b", "B", "RUN")).unwrap();
+        apply_report(&mut nodes, 1000 + 4000, 3600, None, report("b", "B", "RUN")).unwrap();
         assert!(!nodes.contains_key("a") && nodes.contains_key("b"));
     }
 
     #[test]
     fn report_without_id_rejected() {
         let mut nodes = HashMap::new();
-        assert_eq!(apply_report(&mut nodes, 1, 3600, json!({"name": "x"})), Err("missing id"));
+        assert_eq!(apply_report(&mut nodes, 1, 3600, None, json!({"name": "x"})), Err("missing id"));
     }
 
     #[test]
     fn a_new_id_for_the_same_machine_name_replaces_the_stale_node() {
         let mut nodes = HashMap::new();
-        apply_report(&mut nodes, 1000, 3600, report("old", "Win Home", "RUN")).unwrap();
-        apply_report(&mut nodes, 1001, 3600, report("new", " win home ", "RUN")).unwrap();
+        apply_report(&mut nodes, 1000, 3600, None, report("old", "Win Home", "RUN")).unwrap();
+        apply_report(&mut nodes, 1001, 3600, None, report("new", "winhome", "RUN")).unwrap();
         assert_eq!(nodes.len(), 1);
         assert!(nodes.contains_key("new"));
+    }
+
+    #[test]
+    fn a_registered_device_token_replaces_its_previous_id_after_an_arbitrary_rename() {
+        let mut nodes = HashMap::new();
+        apply_report(&mut nodes, 1000, 3600, None, report("old", "Win Home", "RUN")).unwrap();
+        apply_report(
+            &mut nodes,
+            1001,
+            3600,
+            Some("old"),
+            report("new", "Study PC", "IDLE"),
+        )
+        .unwrap();
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes["new"].body["name"], "Study PC");
     }
 
     #[test]

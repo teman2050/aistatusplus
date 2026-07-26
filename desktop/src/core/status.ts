@@ -51,6 +51,8 @@ export function toolBadge(
  */
 const TOOL_ACCENTS: Record<string, string> = {
   claude_code: "#d97757", // Anthropic clay
+  claude_design: "#c084fc", // Design: distinct violet within the Claude family
+  claude_chat: "#f0a36d", // Chat: lighter clay, distinct from Claude Code
   codex: "#727bf7", // Codex icon blue-violet (sampled main color)
   cursor: "#9b9ea6", // monochrome brand -> neutral silver-gray
 };

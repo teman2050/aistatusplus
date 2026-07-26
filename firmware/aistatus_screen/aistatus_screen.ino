@@ -128,7 +128,7 @@ long long g_dayTotal=0, g_monTotal=0;
 int findUse(const String& id){ for(int i=0;i<g_useCount;i++) if(g_use[i].id==id) return i; return -1; }
 int addUse(const String& id){
   if(g_useCount>=MAX_UTOOLS) return -1;
-  UseTool& u=g_use[g_useCount]; u.id=id; u.name=id; u.d=0; u.m=0; u.known=false; return g_useCount++;
+  UseTool& u=g_use[g_useCount]; u.id=id; u.name=id=="codex"?"ChatGPT":id; u.d=0; u.m=0; u.known=false; return g_useCount++;
 }
 
 // ===== 文本宽度（efontCN_16：ASCII 8px，CJK 16px）=====
@@ -474,6 +474,12 @@ void connectWiFi(){
 }
 
 // ===== 解析 /api/nodes/summary =====
+String knownToolName(const String& id){
+  if(id=="claude_code")return "Claude Code";
+  if(id=="codex")return "ChatGPT";
+  if(id=="cursor")return "Cursor";
+  return id;
+}
 bool parseNodes(const String& payload){
   JsonDocument doc; if(deserializeJson(doc,payload)) return false;
   if(!(doc["ok"]|false)) return false;
@@ -486,7 +492,7 @@ bool parseNodes(const String& payload){
     for(JsonObject t : n["tools"].as<JsonArray>()){
       if(nd.toolCount>=MAX_TOOLS) break;
       Tool& tl=nd.tools[nd.toolCount]; tl.id=(const char*)(t["tool_id"]|""); tl.name=(const char*)(t["tool_name"]|"tool"); tl.quota=(const char*)(t["quota"]|""); tl.taskCount=0;
-      String tid=tl.id; tl.accent=accentFor(tid);
+      String tid=tl.id; tl.name=knownToolName(tid); tl.accent=accentFor(tid);
       // 额度水位（周 / 会话已用 %）：Codex 来自本地 rollout，Claude 来自油猴脚本推的 claude.ai usage
       tl.wkPct=-1; tl.sesPct=-1; tl.wkReset=0; tl.sesReset=0;
       JsonObject qu=t["quota_usage"];
