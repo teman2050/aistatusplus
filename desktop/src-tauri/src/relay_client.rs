@@ -380,6 +380,13 @@ mod tests {
                 .record_model("claude_code", "t1", 100, Some("claude-opus-4-8"));
             s.usage
                 .record_model("claude_code", "t1", 250, Some("claude-opus-4-8"));
+            s.set_quota_usage(
+                "codex",
+                Some(crate::store::QuotaUsage {
+                    reset_credits_total_earned: Some(7),
+                    ..Default::default()
+                }),
+            );
         }
         let body = node_body(&store, "node-abc", "PC-A");
         assert_eq!(body["id"], "node-abc");
@@ -398,5 +405,6 @@ mod tests {
             .unwrap();
         assert_eq!(usage_tool["d"], 150);
         assert_eq!(usage_tool["models"][0]["id"], "claude-opus-4-8");
+        assert_eq!(body["quota_usage"]["codex"]["reset_credits_total_earned"], 7);
     }
 }

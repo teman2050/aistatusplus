@@ -32,6 +32,7 @@ export interface QuotaUsage {
   /** Legacy name emitted by AIStatus+ <= 1.1.11. */
   current_balance?: string;
   reset_credits?: number;
+  reset_credits_total_earned?: number;
   reset_credits_expire_at?: number;
   extras_updated_at?: number;
 }

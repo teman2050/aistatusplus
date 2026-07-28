@@ -107,6 +107,50 @@ function update_json(string $file, callable $fn): bool {
     return true;
 }
 
+/// Same locked JSON update, but the callback returns null when the current document already
+/// contains the fact. This keeps unchanged 5-second reports from rewriting the monthly ledger.
+function update_json_if_changed(string $file, callable $fn): bool {
+    $dir = dirname($file);
+    if (!is_dir($dir) && !@mkdir($dir, 0775, true) && !is_dir($dir)) return false;
+    $fp = @fopen($file, 'c+');
+    if (!$fp) return false;
+    if (!@flock($fp, LOCK_EX)) { fclose($fp); return false; }
+    $raw = stream_get_contents($fp);
+    if ($raw === false) {
+        @flock($fp, LOCK_UN);
+        fclose($fp);
+        return false;
+    }
+    $current = json_decode((string)$raw, true);
+    if (!is_array($current)) {
+        if (trim((string)$raw) !== '') {
+            // Never turn a damaged history file into an empty valid one; preserve it for recovery.
+            @flock($fp, LOCK_UN);
+            fclose($fp);
+            return false;
+        }
+        $current = [];
+    }
+    $next = $fn($current);
+    if ($next === null) {
+        @flock($fp, LOCK_UN);
+        fclose($fp);
+        return true;
+    }
+    if (!is_array($next)) {
+        @flock($fp, LOCK_UN);
+        fclose($fp);
+        return false;
+    }
+    $json = json_encode($next, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+    $ok = is_string($json) && rewind($fp) && ftruncate($fp, 0);
+    $written = $ok ? fwrite($fp, $json) : false;
+    $ok = $written !== false && $written === strlen($json) && fflush($fp);
+    @flock($fp, LOCK_UN);
+    fclose($fp);
+    return $ok;
+}
+
 /// Display names are not identities. This compact form only exists to repair old records that
 /// predate token-bound identity (for example `Win Home` and `winhome`). New arbitrary renames are
 /// matched through the registered device token's last node_id instead.
@@ -348,6 +392,209 @@ function usage_quota_fold(string $dir, string $nodeId, array $body): void {
     });
 }
 
+// ================= 配额事实台账 =================
+// nodes.json 只是最新节点快照，会按 prune_ttl 清理；额度重置、促销额度、重置卡等
+// 服务商事实不能随节点离线一起消失。按月保存“发生变化时的真实快照”：
+//   quota-facts-YYYY-MM.json
+//   { "2026-07-28": { "<node>": { "<tool>": [
+//       {"observed_at":1785...,"node_name":"Win","facts":{"week_used":27.5,...}}
+//   ] } } }
+//
+// 只接受明确的白名单字段：不保存 cookie、请求正文、任务内容或未知扩展字段。
+// 缺失字段不补零；0% + reset=0 是客户端的“没有这个窗口”，也不写成真实额度。
+function quota_facts_file(string $dir, string $month): string {
+    return $dir . '/quota-facts-' . $month . '.json';
+}
+
+function quota_fact_percent($value): ?float {
+    if (!is_int($value) && !is_float($value)) return null;
+    $number = (float)$value;
+    return is_finite($number) && $number >= 0.0 && $number <= 100.0 ? $number : null;
+}
+
+function quota_fact_int($value, int $max = PHP_INT_MAX): ?int {
+    if (!is_int($value) && !is_float($value)) return null;
+    $number = (float)$value;
+    if (!is_finite($number) || $number < 0 || $number > $max || floor($number) !== $number) return null;
+    return (int)$number;
+}
+
+function quota_fact_credit($value): ?string {
+    if (!is_string($value)) return null;
+    $credit = trim(preg_replace('/\s+/u', ' ', $value) ?? $value);
+    if ($credit === '' || strlen($credit) > 64) return null;
+    return $credit;
+}
+
+function quota_fact_blocked_hint($value): ?string {
+    if (!is_string($value)) return null;
+    $hint = trim($value);
+    if ($hint === '' || strlen($hint) > 96) return null;
+    return $hint;
+}
+
+/// Reduce one quota_usage object to provider facts only. A real freshly reset 0% window is kept
+/// because it has a positive reset epoch; the all-zero compatibility sentinel is omitted.
+function quota_fact_payload(array $quota): array {
+    $facts = [];
+    foreach (['h5', 'week', 'month'] as $window) {
+        $usedKey = $window . '_used';
+        $resetKey = $window . '_reset';
+        if (!array_key_exists($usedKey, $quota) || !array_key_exists($resetKey, $quota)) continue;
+        $used = quota_fact_percent($quota[$usedKey]);
+        $reset = quota_fact_int($quota[$resetKey]);
+        if ($used === null || $reset === null || $reset <= 0) continue;
+        $facts[$usedKey] = $used;
+        $facts[$resetKey] = $reset;
+    }
+
+    $credit = array_key_exists('promotional_credit', $quota)
+        ? quota_fact_credit($quota['promotional_credit'])
+        : quota_fact_credit($quota['current_balance'] ?? null);
+    if ($credit !== null) $facts['promotional_credit'] = $credit;
+
+    if (array_key_exists('reset_credits', $quota)) {
+        $cards = quota_fact_int($quota['reset_credits'], 10000);
+        if ($cards !== null) {
+            $facts['reset_credits'] = $cards; // 0 is a real provider reading and must survive.
+            if (array_key_exists('reset_credits_expire_at', $quota)) {
+                $expiry = quota_fact_int($quota['reset_credits_expire_at']);
+                if ($expiry !== null) $facts['reset_credits_expire_at'] = $expiry;
+            }
+        }
+    }
+    if (array_key_exists('reset_credits_total_earned', $quota)) {
+        $totalEarned = quota_fact_int($quota['reset_credits_total_earned']);
+        if ($totalEarned !== null) $facts['reset_credits_total_earned'] = $totalEarned;
+    }
+
+    if ($facts && array_key_exists('authoritative', $quota) && is_bool($quota['authoritative'])) {
+        $facts['authoritative'] = $quota['authoritative'];
+    }
+    return $facts;
+}
+
+/// Read both report shapes. New desktops send resident quota_usage at the node root; older builds
+/// only attach it to tools[]. Resident fields win, while a live quota block is kept from tools[].
+function quota_fact_reports(array $body): array {
+    $reports = [];
+    $blockedById = [];
+    $tools = is_array($body['tools'] ?? null) ? $body['tools'] : [];
+    foreach ($tools as $tool) {
+        if (!is_array($tool)) continue;
+        $id = (string)($tool['tool_id'] ?? '');
+        if (!usage_valid_id($id)) continue;
+        if (is_array($tool['quota_usage'] ?? null)) $reports[$id] = $tool['quota_usage'];
+        $blocked = quota_fact_blocked_hint($tool['quota'] ?? null);
+        if ($blocked !== null) $blockedById[$id] = $blocked;
+    }
+    $resident = is_array($body['quota_usage'] ?? null) ? $body['quota_usage'] : [];
+    foreach ($resident as $id => $quota) {
+        $id = (string)$id;
+        if (!usage_valid_id($id) || !is_array($quota)) continue;
+        $reports[$id] = array_replace($reports[$id] ?? [], $quota);
+    }
+
+    $facts = [];
+    foreach ($reports as $id => $quota) {
+        $payload = quota_fact_payload($quota);
+        if (isset($blockedById[$id])) $payload['blocked_quota'] = $blockedById[$id];
+        if ($payload) $facts[$id] = $payload;
+    }
+    // A blocked tool may have no numeric quota_usage yet; the raw reset hint is still a fact.
+    foreach ($blockedById as $id => $blocked) {
+        if (!isset($facts[$id])) $facts[$id] = ['blocked_quota' => $blocked];
+    }
+    return $facts;
+}
+
+function quota_latest_facts(array $ledger, string $nodeId, string $toolId): ?array {
+    $days = array_keys($ledger);
+    rsort($days, SORT_STRING);
+    foreach ($days as $day) {
+        $events = $ledger[$day][$nodeId][$toolId] ?? [];
+        if (!is_array($events)) continue;
+        for ($index = count($events) - 1; $index >= 0; $index--) {
+            $facts = is_array($events[$index] ?? null) ? ($events[$index]['facts'] ?? null) : null;
+            if (is_array($facts)) return $facts;
+        }
+    }
+    return null;
+}
+
+/// Describe only what the provider count proves. An increase means the available count went up;
+/// a decrease is not labeled "used" because it could also have been withdrawn or expired.
+function quota_counter_change(string $key, ?array $previous, array $current): ?array {
+    if (!array_key_exists($key, $current)) return null;
+    $currentCount = (int)$current[$key];
+    if ($previous === null || !array_key_exists($key, $previous)) {
+        return [
+            'kind' => 'observed',
+            'previous' => null,
+            'current' => $currentCount,
+            'delta' => null,
+        ];
+    }
+    $previousCount = (int)$previous[$key];
+    if ($previousCount === $currentCount) return null;
+    $delta = $currentCount - $previousCount;
+    return [
+        'kind' => $delta > 0 ? 'increased' : 'decreased',
+        'previous' => $previousCount,
+        'current' => $currentCount,
+        'delta' => $delta,
+    ];
+}
+
+/// Append at most one observation per changed fact set. The equality check happens under the same
+/// file lock as the write, so concurrent reports cannot duplicate an unchanged snapshot.
+function quota_facts_fold(
+    string $dir,
+    string $nodeId,
+    array $body,
+    ?int $observedAt = null
+): bool {
+    $incoming = quota_fact_reports($body);
+    if (!$incoming) return true;
+    $observedAt = $observedAt ?? time();
+    $day = date('Y-m-d', $observedAt);
+    $month = substr($day, 0, 7);
+    if (!usage_valid_day($day) || !usage_valid_month($month)) return false;
+    $nodeName = trim((string)($body['name'] ?? ''));
+
+    return update_json_if_changed(
+        quota_facts_file($dir, $month),
+        function (array $ledger) use ($day, $nodeId, $nodeName, $observedAt, $incoming) {
+            $changed = false;
+            foreach ($incoming as $toolId => $facts) {
+                $events = $ledger[$day][$nodeId][$toolId] ?? [];
+                if (!is_array($events)) $events = [];
+                $previousFacts = quota_latest_facts($ledger, $nodeId, $toolId);
+                if ($previousFacts == $facts) continue;
+                $event = [
+                    'observed_at' => $observedAt,
+                    'node_name' => $nodeName,
+                    'facts' => $facts,
+                ];
+                $creditsChange = quota_counter_change('reset_credits', $previousFacts, $facts);
+                if ($creditsChange !== null) $event['reset_credits_change'] = $creditsChange;
+                $earnedChange = quota_counter_change(
+                    'reset_credits_total_earned',
+                    $previousFacts,
+                    $facts
+                );
+                if ($earnedChange !== null) {
+                    $event['reset_credits_total_earned_change'] = $earnedChange;
+                }
+                $events[] = $event;
+                $ledger[$day][$nodeId][$toolId] = $events;
+                $changed = true;
+            }
+            return $changed ? $ledger : null;
+        }
+    );
+}
+
 // Allow the CLI regression test to load the real helper functions without entering HTTP routing.
 if (PHP_SAPI === 'cli' && getenv('AISP_RELAY_HELPER_TEST') === '1') return;
 
@@ -421,6 +668,9 @@ if ($method === 'POST' && $path === '/api/node/report') {
     usage_fold($dataDir, $id, $body);
     usage_models_fold($dataDir, $id, $body);
     usage_quota_fold($dataDir, $id, $body);  // 周额度 % 入历史
+    if (!quota_facts_fold($dataDir, $id, $body, $now)) {
+        out(500, ['ok' => false, 'error' => 'quota fact store unavailable']);
+    }
     usage_names($dataDir, $id, $body);
     out(200, ['ok' => true, 'id' => $id]);
 }

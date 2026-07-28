@@ -257,6 +257,8 @@ fn handle(req: &mut Request, store: &Arc<Mutex<Store>>) -> Resp {
                 weekly: Option<Win>,
                 #[serde(default, rename = "resetCredits")]
                 reset_credits: Option<u32>,
+                #[serde(default, rename = "resetCreditsTotalEarned")]
+                reset_credits_total_earned: Option<u32>,
                 #[serde(default, rename = "resetCreditsExpireAt")]
                 reset_credits_expire_at: Option<String>,
             }
@@ -269,7 +271,10 @@ fn handle(req: &mut Request, store: &Arc<Mutex<Store>>) -> Resp {
             };
             match serde_json::from_str::<Payload>(&body) {
                 Ok(p) => {
-                    if p.weekly.is_none() && p.reset_credits.is_none() {
+                    if p.weekly.is_none()
+                        && p.reset_credits.is_none()
+                        && p.reset_credits_total_earned.is_none()
+                    {
                         return json_response(
                             400,
                             r#"{"ok":false,"error":"no ChatGPT usage data"}"#.to_string(),
@@ -306,6 +311,11 @@ fn handle(req: &mut Request, store: &Arc<Mutex<Store>>) -> Resp {
                             .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
                             .map(|value| value.timestamp())
                             .unwrap_or(0);
+                    }
+                    if let Some(total_earned) = p.reset_credits_total_earned {
+                        q.reset_credits_total_earned = Some(total_earned);
+                    }
+                    if p.reset_credits.is_some() || p.reset_credits_total_earned.is_some() {
                         q.extras_updated_at = chrono::Utc::now().timestamp();
                     }
                     s.set_quota_usage("codex", Some(q));
@@ -555,6 +565,7 @@ mod tests {
                 "resetsAt": future.to_rfc3339()
             },
             "resetCredits": 1,
+            "resetCreditsTotalEarned": 7,
             "resetCreditsExpireAt": (future + chrono::Duration::days(7)).to_rfc3339()
         })
         .to_string();
@@ -569,6 +580,7 @@ mod tests {
         assert!(q.week_reset > chrono::Utc::now().timestamp());
         assert!(q.authoritative);
         assert_eq!(q.reset_credits, Some(1));
+        assert_eq!(q.reset_credits_total_earned, Some(7));
         assert!(q.reset_credits_expire_at > q.week_reset);
         assert!(q.extras_updated_at > 0);
 

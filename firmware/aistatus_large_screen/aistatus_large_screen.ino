@@ -24,7 +24,7 @@
 #include <esp_heap_caps.h>
 #include <time.h>
 #include "user_config.h"
-#define AISTATUS_VERSION "1.1.27"
+#define AISTATUS_VERSION "1.1.29"
 #ifndef USE_CJK_FONT
 #define USE_CJK_FONT 1
 #endif

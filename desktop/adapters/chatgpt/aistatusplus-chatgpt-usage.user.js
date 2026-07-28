@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         AIStatus+ ChatGPT 用量同步
 // @namespace    aistatusplus
-// @version      1.3
-// @description  使用 chatgpt.com 已登录会话读取 ChatGPT 全账号配额、重置卡数量和有效期，并推送给本机 AIStatus+。cookie 全程不出浏览器。
+// @version      1.4
+// @description  使用 chatgpt.com 已登录会话读取 ChatGPT 全账号配额、当前重置卡、累计获得次数和有效期，并推送给本机 AIStatus+。cookie 全程不出浏览器。
 // @match        https://chatgpt.com/*
 // @run-at       document-idle
 // @grant        GM_xmlhttpRequest
@@ -11,7 +11,7 @@
 // ==/UserScript==
 
 // ChatGPT 的配额是账号级数据：它包含本机 CLI、云任务和其他电脑的使用，因此比单台电脑
-// rollout 里的最后一次 rate_limits 更完整。本脚本只向 127.0.0.1 发送百分比和重置时刻，
+// rollout 里的最后一次 rate_limits 更完整。本脚本只向 127.0.0.1 发送百分比、重置时刻和重置卡计数，
 // 不读取或发送 cookie、对话、提示词、任务正文。
 
 (function () {
@@ -125,9 +125,14 @@
     // available_count is the provider's explicit count of cards that can be used now. credits[]
     // may include historical, reserved, or otherwise non-countable records, so it is only a
     // source for the expiry date and must never be used to invent the count.
-    if (rawCount == null) return null;
-    const count = Math.floor(rawCount);
-    const expiries = (count > 0 ? available : [])
+    const rawTotalEarned = numberInRange(
+      root.total_earned_count ?? root.totalEarnedCount,
+      0,
+      4_294_967_295,
+    );
+    if (rawCount == null && rawTotalEarned == null) return null;
+    const count = rawCount == null ? null : Math.floor(rawCount);
+    const expiries = (count != null && count > 0 ? available : [])
       .map((credit) =>
         isoTime(
           credit?.expires_at ??
@@ -138,10 +143,15 @@
       )
       .filter(Boolean)
       .sort();
-    return {
-      resetCredits: count,
-      resetCreditsExpireAt: expiries[0] ?? null,
-    };
+    const payload = {};
+    if (count != null) {
+      payload.resetCredits = count;
+      payload.resetCreditsExpireAt = expiries[0] ?? null;
+    }
+    if (rawTotalEarned != null) {
+      payload.resetCreditsTotalEarned = Math.floor(rawTotalEarned);
+    }
+    return payload;
   }
 
   async function readJson(kind, endpoint) {

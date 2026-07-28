@@ -303,6 +303,10 @@ pub struct QuotaUsage {
     pub promotional_credit: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reset_credits: Option<u32>,
+    /// Provider-reported cumulative number of reset credits granted to this account.
+    /// Unlike the currently available count and its expiry, this fact does not expire with a window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_credits_total_earned: Option<u32>,
     #[serde(default)]
     pub reset_credits_expire_at: i64,
     /// Last successful provider-side extras sample. Promotional-credit-only readings are retained
@@ -396,6 +400,7 @@ fn load_quota(dir: &Path) -> HashMap<String, QuotaUsage> {
             || alive(q.week_reset)
             || alive(q.month_reset)
             || alive(q.reset_credits_expire_at)
+            || q.reset_credits_total_earned.is_some()
             || (q.extras_updated_at > 0 && q.extras_updated_at >= now - 24 * 60 * 60)
     });
     map
@@ -565,6 +570,9 @@ impl Store {
                 if extras_fresh {
                     usage.promotional_credit = provider.promotional_credit.clone();
                 }
+                // The cumulative provider fact does not expire with a quota window. Carry the last
+                // reading through a local rollout fallback even if the browser has not refreshed.
+                usage.reset_credits_total_earned = provider.reset_credits_total_earned;
                 let reset_credits_live =
                     provider.reset_credits_expire_at > now
                         || (provider.reset_credits_expire_at <= 0 && extras_fresh);
@@ -572,7 +580,10 @@ impl Store {
                     usage.reset_credits = provider.reset_credits;
                     usage.reset_credits_expire_at = provider.reset_credits_expire_at;
                 }
-                if usage.promotional_credit.is_some() || usage.reset_credits.is_some() {
+                if usage.promotional_credit.is_some()
+                    || usage.reset_credits.is_some()
+                    || usage.reset_credits_total_earned.is_some()
+                {
                     usage.extras_updated_at = provider.extras_updated_at;
                 }
             }
@@ -1014,6 +1025,7 @@ mod tests {
         let mut s = Store::new();
         let mut browser = qu(0.0, 0, 0.0, 0);
         browser.reset_credits = Some(2);
+        browser.reset_credits_total_earned = Some(7);
         browser.reset_credits_expire_at = future;
         browser.extras_updated_at = now;
         s.set_quota_usage("codex", Some(browser));
@@ -1026,8 +1038,33 @@ mod tests {
             Some(2),
             "local rollout must not erase browser reset credits"
         );
+        assert_eq!(got.reset_credits_total_earned, Some(7));
         assert_eq!(got.reset_credits_expire_at, future);
         assert_eq!(got.extras_updated_at, now);
+    }
+
+    #[test]
+    fn cumulative_reset_grants_survive_restart_without_a_live_window() {
+        let dir = temp_dir("reset-grants");
+        {
+            let mut s = Store::new();
+            s.attach_usage(&dir);
+            s.set_quota_usage(
+                "codex",
+                Some(QuotaUsage {
+                    reset_credits_total_earned: Some(7),
+                    extras_updated_at: now_epoch(),
+                    ..Default::default()
+                }),
+            );
+        }
+        let mut fresh = Store::new();
+        fresh.attach_usage(&dir);
+        assert_eq!(
+            fresh.quota_usage_snapshot()["codex"].reset_credits_total_earned,
+            Some(7)
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// Clearing must reach the disk too, or the cleared value would come back on restart.

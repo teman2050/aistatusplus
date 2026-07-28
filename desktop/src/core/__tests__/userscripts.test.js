@@ -271,6 +271,7 @@ describe("ChatGPT account usage userscript", () => {
         },
         resetCredits: 1,
         resetCreditsExpireAt: "2026-08-09T16:00:00.000Z",
+        resetCreditsTotalEarned: 1,
       },
     ]);
   });
@@ -313,6 +314,34 @@ describe("ChatGPT account usage userscript", () => {
     expect(result.warnings).toContain(
       "[AIStatus+] ChatGPT 重置卡字段结构已变化；本轮不覆盖历史数据",
     );
+  });
+
+  it("records the provider's cumulative earned reset count without inventing availability", async () => {
+    const result = await runUserscript(CHATGPT_SCRIPT, async (url) => {
+      if (url === "/backend-api/wham/rate-limit-reset-credits") {
+        return response(200, { total_earned_count: 7 });
+      }
+      return response(500, {});
+    });
+
+    expect(result.posts).toEqual([{ resetCreditsTotalEarned: 7 }]);
+  });
+
+  it("keeps regular ChatGPT collection at ten-minute intervals", async () => {
+    const delays = [];
+    await runUserscript(
+      CHATGPT_SCRIPT,
+      async () => response(500, {}),
+      undefined,
+      {
+        setTimeout: (_callback, delay) => {
+          delays.push(delay);
+          return 1;
+        },
+      },
+    );
+
+    expect(delays).toEqual([10 * 60 * 1000]);
   });
 
   it("refreshes reset credits when the ChatGPT tab returns to the foreground", async () => {
