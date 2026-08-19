@@ -304,7 +304,7 @@
   .task-panel,.devices-panel{min-height:350px;grid-area:auto}
   .wide-surface{margin-top:18px}
 
-  .quota-gauges{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px;padding:6px 0 20px}
+  .quota-gauges{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;padding:6px 0 20px}
   .gauge{text-align:center;min-width:0}
   .gauge-art{position:relative;width:126px;height:70px;margin:0 auto 2px}
   .gauge-art svg{display:block;width:126px;height:70px;overflow:visible}
@@ -422,7 +422,7 @@
 
   @media(max-width:1320px){
     :root{--sidebar-w:205px}.content{padding-left:20px;padding-right:20px}.surface-body{padding-left:20px;padding-right:20px}.surface-head{padding:0 20px}
-    .quota-gauges{gap:4px}.gauge-art,.gauge-art svg{width:110px}.usage-stats{gap:10px}.usage-stat.primary .value{font-size:32px}
+    .quota-gauges{gap:4px}.gauge-art,.gauge-art svg{width:82px}.usage-stats{gap:10px}.usage-stat.primary .value{font-size:32px}
   }
   @media(max-width:1060px){
     .overview-grid{grid-template-columns:1fr}.quota-panel,.usage-panel,.task-panel,.devices-panel{min-height:0}
@@ -437,7 +437,7 @@
   }
   @media(max-width:600px){
     .top-divider{display:none}.conn{max-width:150px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.brand{font-size:18px}
-    .quota-gauges{grid-template-columns:repeat(3,minmax(88px,1fr));overflow-x:auto}.gauge-art,.gauge-art svg{width:90px;height:56px}.gauge-value{font-size:24px}.gauge-label{font-size:12px}.gauge-reset{font-size:10px}
+    .quota-gauges{grid-template-columns:repeat(4,minmax(88px,1fr));overflow-x:auto}.gauge-art,.gauge-art svg{width:90px;height:56px}.gauge-value{font-size:24px}.gauge-label{font-size:12px}.gauge-reset{font-size:10px}
     .quota-table-wrap{padding:0 16px;width:auto}.quota-table{min-width:590px}.quota-table th:first-child,.quota-table td:first-child{width:31%}
     .usage-stats{grid-template-columns:1fr 1fr}.usage-stat.primary{grid-row:span 2}.usage-stat.primary .value{font-size:32px}.usage-note{display:none}
     .segmented button{padding:6px 9px}.chartbox svg{min-height:180px}.device-row{grid-template-columns:1fr}.device-actions{padding-left:18px}
@@ -661,18 +661,22 @@ function quotaWindows(t){
   return rows;
 }
 function quotaAlias(id,name){return id==="claude_code"?"CC":id==="codex"?"GPT":id==="cursor"?"CUR":name;}
-function quotaGauge(t){
-  const p=primaryQuota(t),slot=p.slot;if(!slot)return"";
-  const used=Math.max(0,Math.min(100,Math.round(slot.percent))),remain=100-used;
-  const accent=remain<=20?"#ff6673":"#43d9a3",needle=-90+remain*1.8;
-  const reset=formatQuotaReset(slot.reset)||"等待重置时间";
+function summaryQuotaWindows(t){
+  if(t.id==="codex")return[{slot:t.h5,label:"正常"},{slot:t.week,label:"Spark"}];
+  return[primaryQuota(t)];
+}
+function quotaGauge(t,p=primaryQuota(t)){
+  const slot=p.slot,hasData=!!slot;
+  const used=hasData?Math.max(0,Math.min(100,Math.round(slot.percent))):100,remain=100-used;
+  const accent=hasData?(remain<=20?"#ff6673":"#43d9a3"):"#64738a",needle=-90+remain*1.8;
+  const reset=hasData?(formatQuotaReset(slot.reset)||"等待重置时间"):"暂无数据";
   return`<div class="gauge" style="--accent:${accent}">
     <div class="gauge-art"><svg viewBox="0 0 126 70" aria-hidden="true">
       <path class="gauge-track" pathLength="100" d="M 10 60 A 53 53 0 0 1 116 60"/>
       <path class="gauge-fill" pathLength="100" stroke-dasharray="${remain} 100" d="M 10 60 A 53 53 0 0 1 116 60"/>
       <g class="gauge-needle" style="--needle:${needle}deg"><line x1="63" y1="60" x2="63" y2="29"/></g>
     </svg></div>
-    <div class="gauge-value">${remain}%</div>
+    <div class="gauge-value">${hasData?`${remain}%`:"—"}</div>
     <div class="gauge-label"><b>${esc(quotaAlias(t.id,t.name))}</b> ${p.label}</div>
     <div class="gauge-reset">${esc(reset)}</div>
   </div>`;
@@ -680,7 +684,7 @@ function quotaGauge(t){
 function renderQuota(){
   const q=aggregateQuota(last.nodes||[]);
   if(!q.tools.length){$("quota").innerHTML=`<div class="empty">还没有配额或本月 Token 数据。</div>`;return;}
-  const gauges=q.tools.slice(0,3).map(quotaGauge).join("");
+  const gauges=q.tools.flatMap(t=>summaryQuotaWindows(t).map(window=>quotaGauge(t,window))).slice(0,4).join("");
   const rows=q.tools.flatMap(t=>quotaWindows(t).map(row=>{
     const slot=row.slot,used=slot?Math.max(0,Math.min(100,Number(slot.percent)||0)):null;
     const remain=used==null?null:Math.max(0,100-used);

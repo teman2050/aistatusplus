@@ -631,6 +631,18 @@ describe("relay quota formatting", () => {
     expect(html).not.toContain("toLocaleString");
     expect(html).not.toContain("`${lb} · ${r}`");
   });
+
+  it("shows ChatGPT normal and Spark as independent summary gauges", () => {
+    const html = readFileSync(
+      new URL("../../../../relay/php/board.html", import.meta.url),
+      "utf8",
+    );
+    expect(html).toContain("grid-template-columns:repeat(4,minmax(0,1fr))");
+    expect(html).toContain('if(t.id==="codex")return[{slot:t.h5,label:"正常"},{slot:t.week,label:"Spark"}]');
+    expect(html).toContain(
+      "flatMap(t=>summaryQuotaWindows(t).map(window=>quotaGauge(t,window))).slice(0,4)",
+    );
+  });
 });
 
 describe("relay reset history", () => {
