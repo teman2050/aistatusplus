@@ -79,11 +79,26 @@ export function applyTheme(config: AppConfig) {
 }
 
 /**
+ * Keep user changes made during startup, but layer them on top of the persisted config.
+ * In particular, an unrelated early click must not replace a saved relay token with the
+ * empty value from DEFAULT_CONFIG.
+ */
+export function mergePersistedConfig(
+  persisted: AppConfig,
+  pendingPatch: Partial<AppConfig>,
+): AppConfig {
+  return { ...persisted, ...pendingPatch };
+}
+
+/**
  * Read the config and subscribe to changes. Returns [config, update].
  * update applies locally right away + persists via a Tauri command; the other window syncs via an event.
  */
 export function useConfig(): [AppConfig, (patch: Partial<AppConfig>) => void] {
   const [config, setConfig] = useState<AppConfig>(DEFAULT_CONFIG);
+  const configRef = useRef<AppConfig>(DEFAULT_CONFIG);
+  const hydratedRef = useRef(!IN_TAURI);
+  const pendingPatchRef = useRef<Partial<AppConfig>>({});
   const saveTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 
   useEffect(() => {
@@ -96,25 +111,43 @@ export function useConfig(): [AppConfig, (patch: Partial<AppConfig>) => void] {
       const { invoke } = await import("@tauri-apps/api/core");
       const { listen } = await import("@tauri-apps/api/event");
       try {
-        const c = await invoke<AppConfig>("get_config");
-        setConfig(c);
-        applyTheme(c);
+        const persisted = await invoke<AppConfig>("get_config");
+        const pendingPatch = pendingPatchRef.current;
+        pendingPatchRef.current = {};
+        const next = mergePersistedConfig(persisted, pendingPatch);
+        hydratedRef.current = true;
+        configRef.current = next;
+        setConfig(next);
+        applyTheme(next);
+        if (Object.keys(pendingPatch).length > 0) {
+          await invoke("set_config", { config: next });
+        }
       } catch {
         applyTheme(DEFAULT_CONFIG);
       }
       unlisten = await listen<AppConfig>("config-changed", (e) => {
+        hydratedRef.current = true;
+        configRef.current = e.payload;
         setConfig(e.payload);
         applyTheme(e.payload);
       });
     })();
-    return () => unlisten?.();
+    return () => {
+      clearTimeout(saveTimer.current);
+      unlisten?.();
+    };
   }, []);
 
   const update = (patch: Partial<AppConfig>) => {
-    const next = { ...config, ...patch };
+    const next = { ...configRef.current, ...patch };
+    configRef.current = next;
     setConfig(next); // update locally immediately
     applyTheme(next); // theme/opacity take effect instantly (pure CSS)
     if (!IN_TAURI) return;
+    if (!hydratedRef.current) {
+      pendingPatchRef.current = { ...pendingPatchRef.current, ...patch };
+      return;
+    }
     // debounce persistence: while dragging the slider, write to disk only once it settles
     clearTimeout(saveTimer.current);
     saveTimer.current = setTimeout(() => {

@@ -42,9 +42,15 @@ function gaugeState(remaining: number): string {
 const QUOTA_WINDOW_ORDER: QuotaWindowKey[] = ["h5", "weekly", "month"];
 const EXPECTED_QUOTA_WINDOWS: Record<string, QuotaWindowKey[]> = {
   claude_code: ["h5"],
-  codex: ["weekly"],
+  codex: ["h5", "weekly"],
   cursor: ["month"],
 };
+
+function quotaWindowLabel(toolId: string, key: QuotaWindowKey): string {
+  if (toolId === "codex" && key === "weekly") return t("q_win_spark");
+  if (toolId === "codex" && key === "h5") return t("q_win_normal");
+  return t(`q_win_${key}`);
+}
 
 /**
  * Known primary windows stay visible before a browser has supplied a reading. Optional windows
@@ -97,6 +103,7 @@ function QuotaRows({ entry }: { entry: QuotaEntry }) {
             return (
               <BlockedRow
                 key={`${entry.toolId}:${key}`}
+                toolId={entry.toolId}
                 windowKey={key}
                 blocked={entry.blocked}
               />
@@ -106,6 +113,7 @@ function QuotaRows({ entry }: { entry: QuotaEntry }) {
             return (
               <BlockedGaugeRow
                 key={`${entry.toolId}:${key}`}
+                toolId={entry.toolId}
                 windowKey={key}
                 reset={blockedDisplay.reset}
                 tokens={window?.tokens ?? 0}
@@ -115,7 +123,7 @@ function QuotaRows({ entry }: { entry: QuotaEntry }) {
           if (!window) {
             return (
               <div className="full-quota-metric" key={`${entry.toolId}:${key}`}>
-                <span className="full-quota-win">{t(`q_win_${key}`)}</span>
+                <span className="full-quota-win">{quotaWindowLabel(entry.toolId, key)}</span>
                 <span className="full-gauge" />
                 <span className="full-quota-pct">—</span>
                 <span className="full-quota-reset">{t("no_data")}</span>
@@ -126,7 +134,7 @@ function QuotaRows({ entry }: { entry: QuotaEntry }) {
           const reset = formatWindowCountdown(window.reset) || t("no_data");
           return (
             <div className="full-quota-metric" key={`${entry.toolId}:${window.key}`}>
-              <span className="full-quota-win">{t(`q_win_${window.key}`)}</span>
+              <span className="full-quota-win">{quotaWindowLabel(entry.toolId, window.key)}</span>
               <span className="full-gauge">
                 <span
                   className={`full-gauge-fill ${gaugeState(remaining)}`}
@@ -182,10 +190,12 @@ function WindowTokens({ tokens }: { tokens: number }) {
 
 /** Known reset: use the same columns as a normal quota, with one unambiguous 0% + reset time. */
 function BlockedGaugeRow({
+  toolId,
   windowKey,
   reset,
   tokens = 0,
 }: {
+  toolId: string;
   windowKey: QuotaWindowKey;
   reset: number;
   tokens?: number;
@@ -193,7 +203,7 @@ function BlockedGaugeRow({
   const resetText = formatWindowCountdown(reset) || t("no_data");
   return (
     <div className="full-quota-metric">
-      <span className="full-quota-win">{t(`q_win_${windowKey}`)}</span>
+      <span className="full-quota-win">{quotaWindowLabel(toolId, windowKey)}</span>
       <span className="full-gauge exhausted" />
       <span className="full-quota-pct low">0%</span>
       <span className="full-quota-reset">{resetText}</span>
@@ -204,15 +214,18 @@ function BlockedGaugeRow({
 
 /** Missing/passed reset: keep one concise fallback row, without duplicate countdown + clock. */
 function BlockedRow({
+  toolId,
   windowKey,
   blocked,
 }: {
+  toolId: string;
   windowKey: QuotaWindowKey;
   blocked: NonNullable<QuotaEntry["blocked"]>;
 }) {
   if (blocked.reset > 0 && blocked.reset * 1000 > Date.now()) {
     return (
       <BlockedGaugeRow
+        toolId={toolId}
         windowKey={blocked.weekly ? "weekly" : "h5"}
         reset={blocked.reset}
       />
@@ -223,7 +236,7 @@ function BlockedRow({
   if (!restored) {
     return (
       <div className="full-quota-metric">
-        <span className="full-quota-win">{t(`q_win_${windowKey}`)}</span>
+        <span className="full-quota-win">{quotaWindowLabel(toolId, windowKey)}</span>
         <span className="full-gauge exhausted" />
         <span className="full-quota-pct low">0%</span>
         <span className="full-quota-reset">{formatted.text}</span>
@@ -232,7 +245,7 @@ function BlockedRow({
   }
   return (
     <div className="full-quota-metric restored">
-      <span className="full-quota-win">{t(`q_win_${windowKey}`)}</span>
+      <span className="full-quota-win">{quotaWindowLabel(toolId, windowKey)}</span>
       <span className="full-gauge" />
       <span className="full-quota-pct">—</span>
       <span className="full-quota-reset restored">{formatted.text}</span>
@@ -260,6 +273,7 @@ function DeviceBlock({ node }: { node: NodeSnapshot }) {
             tool={tool}
             tasks={tasks}
             network={node.network}
+            showQuotaWarnings={false}
           />
         ))
       )}

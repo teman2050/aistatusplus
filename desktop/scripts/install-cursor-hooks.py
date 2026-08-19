@@ -2,7 +2,7 @@
 """把 Agent Status Board 的 Cursor hooks 合并进 ~/.cursor/hooks.json。
 
 注册步骤：beforeSubmitPrompt(开始)、afterFileEdit/beforeShellExecution/
-afterShellExecution/beforeReadFile(运行心跳)、stop/sessionEnd(完成)。
+afterShellExecution/beforeReadFile(运行心跳)、afterAgentResponse/stop/sessionEnd(完成)。
 幂等：已存在相同 command 的条目不重复添加。
 安全：写入前备份；保留用户现有 hook（如 rtk 的 preToolUse）。
 生效：Cursor 监听 hooks.json，保存即热重载。
@@ -23,6 +23,7 @@ STEPS = [
     "beforeShellExecution",
     "afterShellExecution",
     "beforeReadFile",
+    "afterAgentResponse",
     "stop",
     "sessionEnd",
 ]

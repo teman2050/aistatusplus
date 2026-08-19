@@ -10,13 +10,13 @@ export type VisibleStatus =
  * A tool's quota windows. Each AI has different ones and only fills in the windows its plan has;
  * a missing window is `used = 0, reset = 0`, which readers treat as "no such number", not "0% used":
  *   Claude Code — 5h + weekly
- *   Codex       — 5h + weekly (its 5h often reports as the weekly one; classified by window length)
+ *   Codex       — normal + Spark (stored in the legacy h5 + weekly compatibility slots)
  *   Cursor      — monthly (billed monthly, so the limit is the billing cycle)
  */
 export interface QuotaUsage {
-  h5_used: number; // 5h window used %
+  h5_used: number; // 5h window used %; Codex compatibility slot = normal quota
   h5_reset: number; // epoch seconds
-  week_used: number; // weekly window used %
+  week_used: number; // weekly window used %; Codex compatibility slot = Spark quota
   week_reset: number;
   month_used?: number; // monthly window used % (Cursor); absent from older nodes
   month_reset?: number;

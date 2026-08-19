@@ -203,7 +203,7 @@ describe("aggregateQuota", () => {
   });
 
   it("shows each AI only the windows its plan actually has", () => {
-    // Claude = 5h + 周, Codex = 周 only, Cursor = 月 only. A window a plan doesn't have arrives
+    // Claude = 5h + 周, Codex = 正常/Spark, Cursor = 月 only. A window a plan doesn't have arrives
     // as used:0/reset:0 and must stay hidden — showing it as "0% used" would invent a limit.
     const soon = epoch("2026-07-16T15:00:00+08:00");
     const later = epoch("2026-07-31T23:59:00+08:00");
@@ -244,7 +244,7 @@ describe("aggregateQuota", () => {
   });
 
   it("reads a resident reading for a tool that isn't connected", () => {
-    // Codex is closed, so it's absent from tools[] — but its weekly percentage still exists.
+    // Codex is closed, so it's absent from tools[] — but its Spark percentage still exists.
     const n = node({
       tools: [],
       quota_usage: {
@@ -698,6 +698,34 @@ describe("formatBlockedQuota", () => {
 });
 
 describe("FullBoard blocked quota rendering", () => {
+  it("renders ChatGPT normal and Spark as two fixed quota rows", () => {
+    const html = renderToStaticMarkup(
+      createElement(FullBoard, {
+        state: {
+          nodes: [
+            node({
+              quota_usage: {
+                codex: {
+                  h5_used: 35,
+                  h5_reset: epoch("2026-07-17T12:00:00+08:00"),
+                  week_used: 62,
+                  week_reset: epoch("2026-07-20T12:00:00+08:00"),
+                },
+              },
+            }),
+          ],
+          source: "local",
+          error: "",
+        },
+        toolsEnabled: { claude_code: false, codex: true, cursor: false },
+      }),
+    );
+    const quotaHtml = html.match(/<section class="full-sec">.*?<\/section>/s)?.[0] ?? "";
+    expect(quotaHtml).toContain('<span class="full-quota-win">正常</span>');
+    expect(quotaHtml).toContain('<span class="full-quota-win">Spark</span>');
+    expect(quotaHtml.match(/class="full-quota-metric"/g)).toHaveLength(2);
+  });
+
   it("renders Claude promotional credit and ChatGPT reset-card expiry as separate account extras", () => {
     vi.useFakeTimers();
     vi.setSystemTime(NOW);

@@ -109,6 +109,11 @@ describe("quotaWarnings", () => {
     expect(w.map((x) => x.key)).toEqual(["h5", "weekly"]);
   });
 
+  it("labels Codex compatibility slots as Normal and Spark", () => {
+    const w = quotaWarnings(usage({ h5_used: 85, week_used: 92 }), NOW, "codex");
+    expect(w.map((x) => x.text.split(" ")[0])).toEqual(["Normal", "Spark"]);
+  });
+
   it("floors remaining percent to match Codex desktop", () => {
     const w = quotaWarnings(usage({ h5_used: 94.2 }), NOW);
     expect(w).toHaveLength(1);

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AIStatus+ ChatGPT 用量同步
 // @namespace    aistatusplus
-// @version      1.4
+// @version      1.6
 // @description  使用 chatgpt.com 已登录会话读取 ChatGPT 全账号配额、当前重置卡、累计获得次数和有效期，并推送给本机 AIStatus+。cookie 全程不出浏览器。
 // @match        https://chatgpt.com/*
 // @run-at       document-idle
@@ -83,21 +83,28 @@
       const secondary = parseWindow(
         rateLimit.secondary_window ?? rateLimit.secondaryWindow ?? rateLimit.secondary,
       );
-      const candidates = [primary, secondary].filter(Boolean);
-      if (!candidates.length) continue;
+      if (!primary && !secondary) continue;
 
-      // ChatGPT 当前在本产品里展示账号周额度。优先按窗口长度识别 7 天窗口；
-      // 旧响应不带长度时，secondary 是周窗口。绝不把短窗口冒充为周额度。
-      const weekly =
-        candidates.find((window) => (window.windowSeconds ?? 0) >= 24 * 60 * 60) ??
-        (secondary && secondary.windowSeconds == null ? secondary : null);
-      if (!weekly) return null;
-      return {
-        weekly: {
+      // ChatGPT 的窗口名才是稳定语义：primary 是正常额度，secondary 是 Codex Spark。
+      // 两者都可能超过 24 小时，不能再按窗口时长猜测，否则只会上报 primary，且会把它
+      // 错标成 Spark。内部字段 session/weekly 仅为兼容既有本地 API；界面将其显示为
+      // “正常”/“Codex Spark”。
+      const session = primary;
+      const weekly = secondary;
+      const payload = {};
+      if (session) {
+        payload.session = {
+          percent: session.percent,
+          resetsAt: session.resetsAt,
+        };
+      }
+      if (weekly) {
+        payload.weekly = {
           percent: weekly.percent,
           resetsAt: weekly.resetsAt,
-        },
-      };
+        };
+      }
+      return Object.keys(payload).length ? payload : null;
     }
     return null;
   }
@@ -210,7 +217,7 @@
         timeout: 4000,
         onload: (response) => {
           if (response.status === 200) {
-            log(`ChatGPT 数据已同步（周 ${payload.weekly?.percent ?? "-"}% · 重置卡 ${payload.resetCredits ?? "-"} → 端口 ${port}）`);
+            log(`ChatGPT 数据已同步（正常 ${payload.session?.percent ?? "-"}% · Spark ${payload.weekly?.percent ?? "-"}% · 重置卡 ${payload.resetCredits ?? "-"} → 端口 ${port}）`);
           } else {
             warn(`本地端口 ${port} HTTP 失败（状态码 ${response.status}）`);
             tryNext();

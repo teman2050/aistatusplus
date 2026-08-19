@@ -325,47 +325,95 @@ fn scan_active(base: &PathBuf) -> HashMap<String, (String, &'static str, String)
     active
 }
 
-/// Parse the last `token_count` event's `rate_limits` from a rollout tail.
-/// primary = 5h window, secondary = weekly window; each has used_percent + resets_at (epoch seconds).
+/// Parse the last recognized `token_count` rate limit from a rollout tail.
+///
+/// Current Codex emits the normal and Spark quotas as separate limit records, not as the
+/// primary/secondary windows of one record:
+///   limit_id="codex"            -> normal quota
+///   limit_id="codex_bengalfox" -> GPT-5.3-Codex-Spark quota
+/// Both currently use `primary` and both are seven-day windows. The QuotaUsage h5/week field
+/// names are legacy storage slots; the frontend labels them Normal/Codex Spark for Codex.
 fn parse_rate_limits(tail: &[String]) -> Option<QuotaUsage> {
-    for line in tail.iter().rev() {
+    let mut current_model: Option<String> = None;
+    let mut latest = None;
+
+    for line in tail {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        if v.get("type").and_then(|t| t.as_str()) == Some("turn_context") {
+            current_model = v
+                .get("payload")
+                .and_then(|p| p.get("model"))
+                .and_then(|m| m.as_str())
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+                .map(str::to_string);
+            continue;
+        }
         if !line.contains("\"rate_limits\"") {
             continue;
         }
-        let v: serde_json::Value = serde_json::from_str(line).ok()?;
-        // real rollout wraps it as {"type":"event_msg","payload":{"type":"token_count","rate_limits":{..}}};
-        // fall back to a top-level rate_limits in case a future format flattens it.
+        // Current desktop rollouts put it under payload.info. Keep the older flattened shapes
+        // as fallbacks so an upgrade does not lose a still-running CLI session.
         let rl = v
             .get("payload")
-            .and_then(|p| p.get("rate_limits"))
-            .or_else(|| v.get("rate_limits"))?;
-        // 按 window_minutes 归类，不按 primary/secondary 的位置 —— Codex 现在的 primary 常常已经是
-        // 周窗口（window_minutes=10080），位置映射会把「周」错标成「会话」。≤6h 归会话，其余归周。
-        // Codex has no monthly window (that's Cursor's); zeros = "no such number" to readers.
-        let mut q = QuotaUsage::default();
-        for k in ["primary", "secondary"] {
-            let Some(w) = rl.get(k) else { continue };
-            if w.is_null() {
-                continue; // "secondary":null 是显式空值，别让它把另一档覆盖成 0
-            }
-            let used = w.get("used_percent").and_then(|x| x.as_f64()).unwrap_or(0.0);
-            let reset = w.get("resets_at").and_then(|x| x.as_i64()).unwrap_or(0);
-            // 有 window_minutes 就按它分（≤6h=会话）；没有就退回位置（primary=会话，secondary=周）
-            let is_session = match w.get("window_minutes").and_then(|x| x.as_i64()) {
-                Some(m) => m <= 360,
-                None => k == "primary",
-            };
-            if is_session {
-                q.h5_used = used;
-                q.h5_reset = reset;
-            } else {
-                q.week_used = used;
-                q.week_reset = reset;
-            }
+            .and_then(|p| {
+                p.get("info")
+                    .and_then(|i| i.get("rate_limits"))
+                    .or_else(|| p.get("rate_limits"))
+            })
+            .or_else(|| v.get("rate_limits"));
+        let Some(rl) = rl else { continue };
+        let limit_id = rl
+            .get("limit_id")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let limit_name = rl
+            .get("limit_name")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if !limit_id.starts_with("codex") && !limit_name.contains("codex") {
+            continue;
         }
-        return Some(q);
+        // Some Spark sessions now report the generic limit_id="codex". The model attached to
+        // the preceding turn_context is authoritative; limit id/name remain a legacy fallback.
+        let model_is_spark = current_model
+            .as_deref()
+            .map(|model| model.to_ascii_lowercase().contains("spark"));
+        let is_spark = model_is_spark
+            .unwrap_or(limit_id == "codex_bengalfox" || limit_name.contains("spark"));
+        let is_normal = !is_spark && (model_is_spark.is_some() || limit_id == "codex");
+        if !is_normal && !is_spark {
+            continue;
+        }
+        let window = ["primary", "secondary"]
+            .into_iter()
+            .filter_map(|key| rl.get(key))
+            .find(|value| !value.is_null());
+        let Some(window) = window else { continue };
+        let Some(used) = window.get("used_percent").and_then(|x| x.as_f64()) else {
+            continue;
+        };
+        let Some(reset) = window.get("resets_at").and_then(|x| x.as_i64()) else {
+            continue;
+        };
+        if !(0.0..=100.0).contains(&used) || reset <= 0 {
+            continue;
+        }
+        let mut q = QuotaUsage::default();
+        if is_spark {
+            q.week_used = used;
+            q.week_reset = reset;
+        } else {
+            q.h5_used = used;
+            q.h5_reset = reset;
+        }
+        latest = Some(q);
     }
-    None
+    latest
 }
 
 /// 取 tail 里最后一条 `token_count` 的 `info.total_token_usage.total_tokens`。
@@ -430,10 +478,11 @@ fn scan_session_tokens(base: &PathBuf) -> Vec<(String, u64, Option<String>)> {
     out
 }
 
-/// Read the newest rollout file's tail and parse its latest rate-limit usage.
-/// The quota is account-wide, so the most recent reading is the current one.
+/// Read rollout tails newest-first until both independent account limits are found.
+/// A normal-model session only reports `codex`; a Spark session only reports
+/// `codex_bengalfox`, so selecting just the newest rollout can never produce both rows.
 fn latest_rate_limits(base: &PathBuf) -> Option<QuotaUsage> {
-    let mut newest: Option<(SystemTime, PathBuf)> = None;
+    let mut files = Vec::<(SystemTime, PathBuf)>::new();
     for day in recent_day_dirs(base) {
         let Ok(rd) = fs::read_dir(&day) else {
             continue;
@@ -444,14 +493,37 @@ fn latest_rate_limits(base: &PathBuf) -> Option<QuotaUsage> {
                 continue;
             }
             if let Ok(mt) = fs::metadata(&p).and_then(|m| m.modified()) {
-                if newest.as_ref().map(|(t, _)| mt > *t).unwrap_or(true) {
-                    newest = Some((mt, p));
-                }
+                files.push((mt, p));
             }
         }
     }
-    let (_, path) = newest?;
-    parse_rate_limits(&read_tail(&path))
+    files.sort_by(|a, b| b.0.cmp(&a.0));
+    let now = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0);
+    let mut merged = QuotaUsage::default();
+    let mut normal_found = false;
+    let mut spark_found = false;
+    for (_, path) in files {
+        let Some(found) = parse_rate_limits(&read_tail(&path)) else {
+            continue;
+        };
+        if !normal_found && found.h5_reset > now {
+            merged.h5_used = found.h5_used;
+            merged.h5_reset = found.h5_reset;
+            normal_found = true;
+        }
+        if !spark_found && found.week_reset > now {
+            merged.week_used = found.week_used;
+            merged.week_reset = found.week_reset;
+            spark_found = true;
+        }
+        if normal_found && spark_found {
+            break;
+        }
+    }
+    (normal_found || spark_found).then_some(merged)
 }
 
 pub fn start(store: Arc<Mutex<Store>>) {
@@ -494,7 +566,7 @@ pub fn start(store: Arc<Mutex<Store>>) {
                     s.apply(tool_event(false));
                 }
             }
-            // report the latest rate-limit usage (5h + weekly) for the quota warning; only while
+            // report the latest rate-limit usage (normal + Spark) for the quota warning; only while
             // recently active, so an idle Codex doesn't resurface stale quota on a hidden tool.
             if recent {
                 if let Some(usage) = latest_rate_limits(&base) {
@@ -557,23 +629,32 @@ mod tests {
         for day in ["02", "04", "06", "08", "09", "12", "14", "15", "16"] {
             fs::create_dir_all(base.join("2026").join("07").join(day)).unwrap();
         }
-        // 老会话开在 07/14，此刻仍在追加（tail 里带着周配额）
+        // 老会话开在 07/14，此刻仍在追加（tail 里带着正常额度）。重置时间使用
+        // 相对当前时间，避免固定样例跨过 2026-07-20 后把测试本身变成过期额度。
         let live = base
             .join("2026")
             .join("07")
             .join("14")
             .join("rollout-2026-07-14T02-11-57-live.jsonl");
-        fs::write(&live, format!("{REAL_TOKEN_COUNT}
-")).unwrap();
+        let future_reset = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 3600;
+        let live_quota = REAL_TOKEN_COUNT.replace(
+            "\"resets_at\":1784518622",
+            &format!("\"resets_at\":{future_reset}"),
+        );
+        fs::write(&live, format!("{live_quota}\n")).unwrap();
 
         let dirs = recent_day_dirs(&base);
         assert!(
             dirs.iter().any(|d| d.ends_with("14")),
             "07/14 不在扫描范围里，正在跑的会话会隐身：{dirs:?}"
         );
-        // 扫得到 = 配额读得出来（这台机器上就是「周 69%」那条）
+        // 扫得到 = 配额读得出来（普通 Codex 记录映射到“正常”槽位）
         let usage = latest_rate_limits(&base).expect("活会话的 rate_limits 没读出来");
-        assert_eq!(usage.week_used, 78.0);
+        assert_eq!(usage.h5_used, 78.0);
         let _ = fs::remove_dir_all(&base);
     }
 
@@ -761,36 +842,47 @@ mod tests {
         assert_eq!(ev.transcript_path.as_deref(), Some("rollout.jsonl"));
     }
 
-    /// 真实数据里 primary 的 window_minutes=10080（周），secondary=null。按窗口归类应落到「周」，
-    /// 不是「会话」；且 null 窗口不能把解析搞崩。
+    /// The normal account quota is `limit_id=codex`; its seven-day duration does not make it
+    /// the separate Spark quota.
     #[test]
-    fn parse_rate_limits_classifies_by_window_not_position() {
+    fn parse_rate_limits_maps_codex_to_normal() {
         let u = parse_rate_limits(&[REAL_TOKEN_COUNT.to_string()]).unwrap();
-        assert_eq!(u.week_used, 78.0); // primary 是周窗口 -> 归到 week
-        assert_eq!(u.h5_used, 0.0); // 没有 ≤6h 的窗口
+        assert_eq!(u.h5_used, 78.0);
+        assert_eq!(u.h5_reset, 1784518622);
+        assert_eq!(u.week_used, 0.0);
     }
 
     #[test]
-    fn parse_rate_limits_from_token_count() {
-        // real rollout shape: primary = 5h window, secondary = weekly window
-        let line = r#"{"timestamp":"2026-07-07T14:16:54","type":"event_msg","payload":{"type":"token_count","info":{},"rate_limits":{"limit_id":"codex","primary":{"used_percent":7.0,"window_minutes":300,"resets_at":1783407231},"secondary":{"used_percent":28.0,"window_minutes":10080,"resets_at":1783881282},"plan_type":"plus"}}}"#.to_string();
+    fn parse_rate_limits_maps_bengalfox_to_spark() {
+        let line = r#"{"type":"event_msg","payload":{"type":"token_count","info":{"rate_limits":{"limit_id":"codex_bengalfox","limit_name":"GPT-5.3-Codex-Spark","primary":{"used_percent":3.0,"window_minutes":10080,"resets_at":1787569898},"secondary":null}}}}"#.to_string();
         let u = parse_rate_limits(&[line]).unwrap();
-        assert_eq!(u.h5_used, 7.0);
-        assert_eq!(u.h5_reset, 1783407231);
-        assert_eq!(u.week_used, 28.0);
-        assert_eq!(u.week_reset, 1783881282);
+        assert_eq!(u.h5_used, 0.0);
+        assert_eq!(u.week_used, 3.0);
+        assert_eq!(u.week_reset, 1787569898);
+    }
+
+    #[test]
+    fn parse_rate_limits_uses_spark_model_when_limit_id_is_codex() {
+        let lines = vec![
+            r#"{"type":"turn_context","payload":{"model":"gpt-5.3-codex-spark"}}"#.to_string(),
+            r#"{"type":"event_msg","payload":{"type":"token_count","info":{"rate_limits":{"limit_id":"codex","primary":{"used_percent":7.0,"window_minutes":10080,"resets_at":1787569774}}}}}"#.to_string(),
+        ];
+        let u = parse_rate_limits(&lines).unwrap();
+        assert_eq!(u.h5_used, 0.0);
+        assert_eq!(u.week_used, 7.0);
+        assert_eq!(u.week_reset, 1787569774);
     }
 
     #[test]
     fn parse_rate_limits_takes_latest() {
         let lines = vec![
-            r#"{"type":"event_msg","payload":{"type":"token_count","rate_limits":{"primary":{"used_percent":1.0,"resets_at":10},"secondary":{"used_percent":2.0,"resets_at":20}}}}"#.to_string(),
+            r#"{"type":"event_msg","payload":{"type":"token_count","info":{"rate_limits":{"limit_id":"codex","primary":{"used_percent":1.0,"resets_at":1787000010}}}}}"#.to_string(),
             r#"{"type":"response_item","payload":{"type":"custom_tool_call"}}"#.to_string(),
-            r#"{"type":"event_msg","payload":{"type":"token_count","rate_limits":{"primary":{"used_percent":90.0,"resets_at":11},"secondary":{"used_percent":95.0,"resets_at":21}}}}"#.to_string(),
+            r#"{"type":"event_msg","payload":{"type":"token_count","info":{"rate_limits":{"limit_id":"codex","primary":{"used_percent":90.0,"resets_at":1787000011}}}}}"#.to_string(),
         ];
         let u = parse_rate_limits(&lines).unwrap();
         assert_eq!(u.h5_used, 90.0, "the latest reading wins");
-        assert_eq!(u.week_used, 95.0);
+        assert_eq!(u.week_used, 0.0);
     }
 
     #[test]

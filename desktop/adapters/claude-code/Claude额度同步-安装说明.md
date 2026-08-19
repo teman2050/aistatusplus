@@ -3,9 +3,13 @@
 让屏幕上 Claude Code 下面显示「会话/周额度用了多少 %」和 Usage credits 的
 **Promotional credit**，方便你判断周期额度、避免被限流。
 Claude Code 用的就是你 Claude 订阅的额度，所以这条水位 = 你 Code 的周期额度水位。
-跟 Cursor 那个脚本一样：用你已登录的浏览器抓，cookie 不出浏览器，不复制粘贴。
 
-## 一次性安装
+AIStatus+ 开启“自动集成”后，会直接读取 Claude Code 2.1.80 及更新版提供给
+status line 的 `rate_limits`，运行 Claude Code 时不再要求打开 Chrome 或 claude.ai。
+下面的浏览器脚本只用于补充 Promotional credit，以及兼容不提供 `rate_limits` 的旧版。
+它使用浏览器现有登录态，cookie 不出浏览器，不需要复制粘贴。
+
+## 浏览器补充脚本（可选）
 
 和 Cursor 脚本完全一样的装法（如果你已经装过 Cursor 脚本，Tampermonkey 都现成的）：
 
@@ -19,7 +23,7 @@ Claude Code 用的就是你 Claude 订阅的额度，所以这条水位 = 你 Co
 **不会自动共享**。Claude 登录在哪一个 Chrome，就在那个 Chrome 里安装；若两个都需要抓取，
 两个 Chrome 都要分别安装 Tampermonkey、打开“允许用户脚本”，并分别保存此脚本。
 
-## 怎么用
+## 浏览器脚本怎么用
 
 开着一个 **claude.ai** 的标签页（登录状态）即可。按电脑本地时间：
 
@@ -50,6 +54,9 @@ Claude Code 用的就是你 Claude 订阅的额度，所以这条水位 = 你 Co
 - **确认生效**：claude.ai 页面 F12 → Console，看到
   `[AIStatus+] Claude 额度已同步（会话 70% · 周 40% · 促销额度 $102.30 → 端口 78xx）`
   就是通了。
+- **Claude Code 自动更新**：Code 每次完成响应后都会把最新 5h/周额度交给 AIStatus+；
+  不需要保持 claude.ai 标签页打开。首次安装或升级后需重启 Claude Code 会话，让新的
+  status line 配置生效。
 - **额度条是常驻数据**：Claude Code 没在运行时也会保留上一次成功同步的读数。
 
 ## 诊断日志

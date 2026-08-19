@@ -10,6 +10,16 @@
 // 本地联调（你电脑的局域网 IP + 本地 relay 端口，HTTP）：
 //   #define RELAY_URL "http://192.168.1.120:7810/api/nodes/summary"
 
+// 默认 HTTPS 地址使用固件内置的 Let's Encrypt ISRG Root X1 根证书校验服务器身份。
+// 若换成其他证书机构签发的自定义 HTTPS 中转，请在本文件定义 RELAY_ROOT_CA，指向对应 PEM 根证书；
+// 不要用空字符串或 setInsecure() 绕过校验。本地纯 HTTP 联调不读取该配置。
+//   static const char MY_RELAY_ROOT_CA[] PROGMEM = R"EOF(
+//   -----BEGIN CERTIFICATE-----
+//   ...
+//   -----END CERTIFICATE-----
+//   )EOF";
+//   #define RELAY_ROOT_CA MY_RELAY_ROOT_CA
+
 // 访问令牌（access token）—— 和网页看板登录用的同一个。读聚合需要它。
 #define RELAY_TOKEN "YOUR_ACCESS_TOKEN"
 

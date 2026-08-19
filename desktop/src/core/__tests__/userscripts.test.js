@@ -231,7 +231,7 @@ describe("Claude quota userscript", () => {
 });
 
 describe("ChatGPT account usage userscript", () => {
-  it("uploads the provider-wide weekly window from the current wham response", async () => {
+  it("maps primary to normal and secondary to Codex Spark without inferring from window length", async () => {
     const result = await runUserscript(CHATGPT_SCRIPT, async (url, options) => {
       expect(options.credentials).toBe("include");
       if (url === "/backend-api/wham/rate-limit-reset-credits") {
@@ -252,7 +252,7 @@ describe("ChatGPT account usage userscript", () => {
         rate_limit: {
           primary_window: {
             used_percent: 64,
-            limit_window_seconds: 18_000,
+            limit_window_seconds: 604_800,
             reset_at: 1_785_000_000,
           },
           secondary_window: {
@@ -265,6 +265,10 @@ describe("ChatGPT account usage userscript", () => {
     });
     expect(result.posts).toEqual([
       {
+        session: {
+          percent: 64,
+          resetsAt: "2026-07-25T17:20:00.000Z",
+        },
         weekly: {
           percent: 27.5,
           resetsAt: "2026-08-01T16:00:00.000Z",
@@ -405,6 +409,7 @@ describe("ChatGPT account usage userscript", () => {
         },
         }),
     );
+    expect(wrapped.posts[0].session.percent).toBe(20);
     expect(wrapped.posts[0].weekly.percent).toBe(31);
 
     const shortOnly = await runUserscript(CHATGPT_SCRIPT, async (url) =>
@@ -420,8 +425,14 @@ describe("ChatGPT account usage userscript", () => {
         },
         }),
     );
-    expect(shortOnly.posts).toHaveLength(0);
-    expect(shortOnly.warnings.some((line) => line.includes("不覆盖历史数据"))).toBe(true);
+    expect(shortOnly.posts).toEqual([
+      {
+        session: {
+          percent: 99,
+          resetsAt: "2026-07-25T17:20:00.000Z",
+        },
+      },
+    ]);
   });
 });
 
@@ -622,6 +633,29 @@ describe("relay quota formatting", () => {
   });
 });
 
+describe("relay reset history", () => {
+  it("records and labels seven-day expiry inference in a dedicated server table", () => {
+    const board = readFileSync(
+      new URL("../../../../relay/php/board.html", import.meta.url),
+      "utf8",
+    );
+    const relay = readFileSync(
+      new URL("../../../../relay/php/index.php", import.meta.url),
+      "utf8",
+    );
+    expect(board).toContain('id="reset-history-panel"');
+    expect(board).toContain('id="reset-history"');
+    expect(board).toContain("/api/quota/reset-history?limit=200");
+    expect(board).toContain("到期时间 − ${Number(event.validity_days)||7} 天");
+    const script = board.match(/<script>([\s\S]*)<\/script>/)?.[1];
+    expect(script).toBeTruthy();
+    expect(() => new Function(script)).not.toThrow();
+    expect(relay).toContain("const RESET_CREDIT_VALIDITY_SECONDS = 7 * 24 * 60 * 60;");
+    expect(relay).toContain("'reset_credits_inferred_at'");
+    expect(relay).toContain("'/api/quota/reset-history'");
+  });
+});
+
 describe("relay page metadata", () => {
   it("uses the same non-empty data-list favicon in the Rust and PHP boards", () => {
     const web = readFileSync(new URL("../../../../web/board.html", import.meta.url), "utf8");
@@ -724,6 +758,11 @@ describe("full quota layout", () => {
     expect(firmware).toContain('http.addHeader("Accept-Encoding","identity");');
     expect(firmware).toContain('http.addHeader("Connection","close");');
     expect(firmware).toContain("http.setReuse(false); http.setConnectTimeout(4000); http.setTimeout(4000);");
+    expect(firmware).toContain("secure.setCACert(RELAY_ROOT_CA);");
+    expect(firmware).not.toContain("secure.setInsecure();");
+    expect(firmware).toContain('configTzTime(TZ_INFO,"pool.ntp.org","ntp.aliyun.com","time.cloudflare.com");');
+    expect(firmware).toContain("const size_t FETCH_MAX_PAYLOAD_BYTES=64*1024");
+    expect(firmware).toContain("LimitedStringStream sink(payload,FETCH_MAX_PAYLOAD_BYTES);");
     expect(firmware).toContain("const int FETCH_ERR_EMPTY=-1006, FETCH_ERR_TRUNCATED=-1007, FETCH_ERR_NOT_JSON=-1008;");
     expect(firmware).toContain("bool validateResponseBody(int& resultCode,int httpStatus,const String& payload)");
     expect(firmware).toContain("action=response_body_retry");
@@ -732,7 +771,7 @@ describe("full quota layout", () => {
     expect(firmware).toContain('lcd.print("完整日志: USB 串口 115200")');
     expect(firmware).toContain('else if(!lastScreen.startsWith("ERR:")) drawMsg("WiFi","正在重新连接",C_YELLOW);');
     expect(firmware).toContain("const int FETCH_ERR_PARSE=-1001");
-    expect(firmware).toContain("if(code==FETCH_ERR_PARSE || code==FETCH_ERR_EMPTY || code==FETCH_ERR_TRUNCATED || code==FETCH_ERR_NOT_JSON)return FAIL_DATA;");
+    expect(firmware).toContain("code==FETCH_ERR_NOT_JSON || code==FETCH_ERR_TOO_LARGE)return FAIL_DATA;");
     expect(firmware).toContain("if(code<0 && code>-1000)return FAIL_TRANSPORT;");
     expect(firmware).not.toContain('if(code==-2) next="数据异常";');
     expect(firmware).not.toContain("code!=-2");
@@ -744,26 +783,32 @@ describe("full quota layout", () => {
     expect(firmware).toContain('return failParse("S04","missing_nodes",payload);');
     expect(firmware).toContain('Serial.printf("[AISP][%lu][ERROR_BEGIN]');
     expect(firmware).toContain('Serial.printf("[AISP][%lu][ERROR_BODY_BEGIN]');
-    expect(firmware).toContain("Serial.write((const uint8_t*)payload.c_str(),actualBytes);");
+    expect(firmware).toContain("Serial.write((const uint8_t*)payload.c_str(),loggedBytes);");
+    expect(firmware).toContain("body_truncated=%d");
     expect(firmware).toContain('Serial.printf("[AISP][%lu][ERROR_END]');
     expect(firmware).toContain('Serial.printf("[AISP][%lu][HTTP]');
     expect(firmware).toContain('Serial.printf("[AISP][%lu][PARSE_OK]');
     expect(firmware).toContain('const char* responseHeaders[]={"Content-Type","Content-Length","Content-Encoding","Transfer-Encoding"};');
-    expect(firmware).toContain("if(httpCode>0)payload=http.getString();");
+    expect(firmware).toContain("int bodyResult=http.writeToStream(&sink);");
+    expect(firmware).not.toContain("payload=http.getString()");
     expect(firmware).toContain('"数据异常 "+g_lastParseCode');
     expect(firmware).toContain('if(!doc["nodes"].is<JsonArray>())');
     expect(firmware).toContain("HTTPClient::errorToString(code)");
-    expect(firmware).toContain("g_failureKindStreak<FETCH_FAIL_GRACE");
+    expect(firmware).toContain("g_failureKindStreak<FETCH_FAIL_GRACE && g_fetchFailures<FETCH_FAIL_GRACE");
     expect(firmware).toContain('Serial.printf("[AISP][%lu][FAIL]');
     expect(firmware).toContain('Serial.printf("[AISP][%lu][UI] redraw=full');
-    expect(firmware).toContain("if(fetchIsHung(now))");
+    expect(firmware).toContain("if(fetchIsHung(now,hungFetch,hungElapsed))");
     expect(firmware).toContain("if(g_manualRestartPending && now-g_manualRestartAt>=MANUAL_RESTART_DELAY_MS){ ESP.restart(); return; }");
-    expect(firmware).toContain("#define SHOW_CHATGPT_5H 0");
-    expect(firmware).toContain('return id.indexOf("chatgpt")>=0 || name.indexOf("chatgpt")>=0;');
-    expect(firmware).toContain('bool quotaSupportsSession(const QuotaTool& q){ return SHOW_CHATGPT_5H || !isChatGPT(q); }');
+    expect(firmware).not.toContain("SHOW_CHATGPT_5H");
+    expect(firmware).toContain('drawSummaryGauge(123,g_quota[codex],g_quota[codex].sesUsed,"正常")');
+    expect(firmware).toContain('drawSummaryGauge(197,g_quota[codex],g_quota[codex].wkUsed,"Spark")');
+    expect(firmware).toContain("void drawChatGPTQuotaMetric(const QuotaTool& q");
+    expect(firmware).toContain('drawChatGPTQuotaMetric(q,x+18,y+29,"正常",q.sesUsed,q.sesReset,false);');
+    expect(firmware).toContain('drawChatGPTQuotaMetric(q,x+18,y+54,"Spark",q.wkUsed,q.wkReset,true);');
     expect(firmware).toContain("const int FETCH_FAIL_GRACE=3");
     expect(firmware).toContain("drawFailureScreen(kind,code,detail);");
     expect(firmware).toContain('next="重连中"');
+    expect(firmware).toContain('else if(kind==FAIL_TLS) next="TLS 异常";');
     expect(firmware).toContain("String bodySig=buildBodySig(), quotaSig=buildQuotaSig(), tokenSig=buildTokenSig();");
     expect(firmware).toContain("if(quotaChanged)drawSummaryQuota();");
     expect(firmware).toContain("if(bodyChanged || nodeCountChanged)drawSummaryTasks();");
@@ -772,7 +817,13 @@ describe("full quota layout", () => {
     expect(firmware).toContain("RUN_BLINK_MS=1000");
     expect(firmware).toContain("lastBlink=now; g_blinkOn=!g_blinkOn; redrawRunningMarkers();");
     expect(firmware).not.toContain("steps*RUN_BLINK_MS");
-    expect(firmware).toContain('xTaskCreatePinnedToCore(fetchWorker,"aisp-fetch",12288,nullptr,1,nullptr,0)');
+    expect(firmware).toContain('xTaskCreatePinnedToCore(fetchWorker,"aisp-fetch",12288,nullptr,1,&g_fetchWorkerTask,0)');
+    expect(firmware).toContain("ulTaskNotifyTake(pdTRUE,portMAX_DELAY);");
+    expect(firmware).toContain("xTaskNotifyGive(g_fetchWorkerTask);");
+    expect(firmware.match(/xTaskCreatePinnedToCore\(/g)).toHaveLength(1);
+    expect(firmware).toContain("connectWiFi();\n  if(WiFi.status()==WL_CONNECTED)requestFetchAsync();");
+    expect(firmware).not.toContain("connectWiFi(); update(true);");
+    expect(firmware).not.toContain("void update(bool force)");
     expect(firmware).toContain("consumeFetchResult();");
     expect(firmware).not.toContain("update(false);");
     expect(firmware).toContain('String day=g_dayTotal>0?fmtTokens(g_dayTotal):String("-");');
@@ -812,7 +863,7 @@ describe("provider display order", () => {
     expect(board).toContain('codex:"ChatGPT"');
     expect(relay).toContain("$tool['tool_name'] = 'ChatGPT'");
     expect(board).toContain("const tools=orderedTools(n.tools)");
-    expect(board).toContain("tools=orderedTools(u.tools)");
+    expect(board).toContain("allTools=orderedTools(u.tools)");
     expect(board).toContain("tools=orderedTools(w.tools)");
     expect(relay.match(/usort\(\$toolsOut, 'compare_tools'\)/g)).toHaveLength(2);
   });

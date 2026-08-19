@@ -62,7 +62,7 @@ pub fn node_body(store: &Arc<Mutex<Store>>, id: &str, name: &str) -> serde_json:
         // 日/月 token 用量：{day, month, tools:[{id, d, m}]}，屏幕下半屏用它
         "usage": usage,
         // 配额水位 {tool_id: {h5_used,...}}：和 token 账本一样是常驻值，与「此刻这个工具开着没」无关。
-        // tools[] 只有正在连着的工具，Codex 没开的时候它的周额度不该从看板上消失。
+        // tools[] 只有正在连着的工具，Codex 没开时它的正常/Spark 额度也不该从看板上消失。
         // 加在顶层是纯增量：固件/旧读端只认 tools[].quota_usage，看不见这个字段也不会坏。
         "quota_usage": quota_usage,
     })

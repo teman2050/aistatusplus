@@ -28,7 +28,7 @@ try {
                 'authoritative' => true,
                 'reset_credits' => 0,
                 'reset_credits_total_earned' => 1,
-                'reset_credits_expire_at' => 1786286034,
+                'reset_credits_expire_at' => 1785911460, // 2026-08-05 14:31 +08:00
                 'extras_updated_at' => 1785206300,
                 'cookie' => 'must-not-be-saved',
             ],
@@ -56,7 +56,11 @@ try {
     quota_expect(!isset($codex['h5_used']) && !isset($codex['h5_reset']), '0/0 sentinel was invented as a window');
     quota_expect($codex['reset_credits'] === 0, 'a real zero reset-card count was dropped');
     quota_expect($codex['reset_credits_total_earned'] === 1, 'cumulative earned resets were dropped');
-    quota_expect($codex['reset_credits_expire_at'] === 1786286034, 'reset-card expiry was lost');
+    quota_expect($codex['reset_credits_expire_at'] === 1785911460, 'reset-card expiry was lost');
+    quota_expect(
+        !isset($codex['reset_credits_inferred_at']),
+        'zero available reset cards invented a grant time'
+    );
     quota_expect($codex['blocked_quota'] === 'weekly|2026-08-02 03:28', 'blocked reset hint was lost');
     quota_expect(!isset($codex['cookie']), 'unknown sensitive field was persisted');
     quota_expect(
@@ -141,6 +145,79 @@ try {
         'reset-card decrease was inferred incorrectly'
     );
 
+    // A newly available card keeps both the provider expiry and the inferred seven-day start.
+    $body['quota_usage']['codex']['reset_credits'] = 1;
+    $body['quota_usage']['codex']['reset_credits_total_earned'] = 4;
+    quota_expect(quota_facts_fold($dir, 'win', $body, $observedAt + 20), 'new grant fold failed');
+    $ledger = load_json($file);
+    $codexEvents = $ledger[$day]['win']['codex'];
+    $latest = $codexEvents[count($codexEvents) - 1]['facts'];
+    quota_expect(
+        $latest['reset_credits_inferred_at'] === 1785306660,
+        '2026-08-05 14:31 expiry did not infer 2026-07-29 14:31 reset time'
+    );
+
+    // The table source deduplicates repeated facts and reports the exact requested inferred time.
+    quota_expect(quota_facts_fold($dir, 'win-2', $body, $observedAt + 25), 'second node fold failed');
+    $history = quota_reset_history($dir);
+    quota_expect(count($history) === 1, 'same reset expiry was duplicated across computers');
+    quota_expect($history[0]['tool_id'] === 'codex', 'reset history lost the tool');
+    quota_expect($history[0]['reset_at'] === 1785306660, 'reset history has the wrong reset time');
+    quota_expect($history[0]['expires_at'] === 1785911460, 'reset history has the wrong expiry');
+    quota_expect($history[0]['available'] === 2, 'reset history lost the highest available count');
+    quota_expect($history[0]['total_earned'] === 4, 'reset history lost the cumulative count');
+    quota_expect(
+        $history[0]['nodes'] === ['Win home'],
+        'reset history did not deduplicate the reporting device label'
+    );
+
+    // A quota-window expiry change records the last peak and the first new-window reading.
+    // This is the concrete "reset while 40% used" case requested for the server table.
+    $windowResetAt = 1785306660; // 2026-07-29 14:31 +08:00
+    $windowBody = [
+        'name' => 'Reset observer',
+        'quota_usage' => [
+            'codex' => [
+                'h5_used' => 40.0,
+                'h5_reset' => $windowResetAt,
+                'week_used' => 27.5,
+                'week_reset' => 1785681234,
+                'authoritative' => true,
+                'reset_credits' => 1,
+                'reset_credits_total_earned' => 4,
+            ],
+        ],
+    ];
+    quota_expect(
+        quota_facts_fold($dir, 'reset-observer', $windowBody, $windowResetAt - 60),
+        'pre-reset quota observation failed'
+    );
+    $windowBody['quota_usage']['codex']['h5_used'] = 0.0;
+    $windowBody['quota_usage']['codex']['h5_reset'] = $windowResetAt + 5 * 60 * 60;
+    quota_expect(
+        quota_facts_fold($dir, 'reset-observer', $windowBody, $windowResetAt + 10),
+        'post-reset quota observation failed'
+    );
+    $windowHistory = quota_window_reset_history($dir);
+    $h5Events = array_values(array_filter(
+        $windowHistory,
+        fn($event) => $event['tool_id'] === 'codex' && $event['window'] === 'h5'
+    ));
+    quota_expect(count($h5Events) === 1, 'confirmed 5h reset was not deduplicated');
+    quota_expect($h5Events[0]['confirmed'] === true, 'expiry change was not confirmed');
+    quota_expect($h5Events[0]['reset_at'] === $windowResetAt, '5h reset time is inaccurate');
+    quota_expect((float)$h5Events[0]['used_before'] === 40.0, 'pre-reset 40% was lost');
+    quota_expect((float)$h5Events[0]['used_after'] === 0.0, 'post-reset 0% was lost');
+    quota_expect((float)$h5Events[0]['recovered_pct'] === 40.0, 'released percentage is wrong');
+    quota_expect(
+        $h5Events[0]['expires_at'] === $windowResetAt + 5 * 60 * 60,
+        'new 5h expiry is inaccurate'
+    );
+    quota_expect(
+        $h5Events[0]['nodes'] === ['Reset observer'],
+        'window reset source node was lost'
+    );
+
     // Legacy reports with only tools[].quota_usage remain recordable.
     $legacy = [
         'name' => 'Old Mac',
@@ -162,8 +239,10 @@ try {
     file_put_contents($brokenFile, '{damaged');
     quota_expect(!quota_facts_fold($dir, 'win', $body, $brokenAt), 'damaged ledger was accepted');
     quota_expect(file_get_contents($brokenFile) === '{damaged', 'damaged ledger was overwritten');
-
     echo "relay quota facts helpers OK\n";
+} catch (Throwable $error) {
+    fwrite(STDERR, $error->getMessage() . "\n");
+    exit(1);
 } finally {
     foreach (glob($dir . '/*') ?: [] as $file) unlink($file);
     rmdir($dir);

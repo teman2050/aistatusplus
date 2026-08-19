@@ -253,7 +253,7 @@ pub struct ToolView {
 /// fills in the windows its plan actually has — a missing window is `used = 0, reset = 0`, which
 /// readers treat as "no such number" rather than "0% used":
 ///   Claude Code — 5h + weekly     (userscript ← claude.ai usage API)
-///   Codex       — 5h + weekly     (rollout rate_limits: primary / secondary)
+///   Codex       — normal + Spark  (stored in legacy h5 + weekly compatibility slots)
 ///   Cursor      — monthly         (userscript ← cursor.com get-current-period-usage;
 ///                                  the plan is billed monthly, so its limit is the billing cycle)
 /// `*_used` is the percent used (0-100); `*_reset` is the epoch-seconds reset time.
@@ -465,22 +465,28 @@ impl Store {
         let delta = self
             .usage
             .record_model(tool_id, session, session_total, model);
-        self.add_window_tokens(tool_id, delta);
+        self.add_window_tokens(tool_id, delta, model);
     }
 
     /// Fold a freshly counted token delta into every quota window of this tool that is still
     /// open (reset moment known and ahead of us). Without an anchor we cannot say which window
     /// the tokens belong to, so they are deliberately left out rather than guessed into one.
-    fn add_window_tokens(&mut self, tool_id: &str, delta: u64) {
+    fn add_window_tokens(&mut self, tool_id: &str, delta: u64, model: Option<&str>) {
         if delta > 0 {
             if let Some(q) = self.quota_usage.get_mut(tool_id) {
                 let now = now_epoch();
                 let mut touched = false;
-                if q.h5_reset > now {
+                // Codex's normal and Spark quotas are independent model pools. Known normal
+                // models burn only the normal slot; GPT-5.3-Codex-Spark burns only the Spark
+                // slot. Unknown/legacy model names retain the old both-windows fallback.
+                let known_codex_model = tool_id == "codex" && model.is_some();
+                let spark_model = known_codex_model
+                    && model.is_some_and(|name| name.to_ascii_lowercase().contains("spark"));
+                if q.h5_reset > now && (!known_codex_model || !spark_model) {
                     q.h5_tokens += delta;
                     touched = true;
                 }
-                if q.week_reset > now {
+                if q.week_reset > now && (!known_codex_model || spark_model) {
                     q.week_tokens += delta;
                     touched = true;
                 }
@@ -552,15 +558,25 @@ impl Store {
     /// token deltas but must not replace the provider-wide percentage/reset pair.
     pub fn set_quota_usage_fallback(&mut self, tool_id: &str, usage: QuotaUsage) {
         let now = now_epoch();
-        // ChatGPT's browser source currently owns its weekly window. Do not let an unrelated
-        // local 5h fallback keep an expired weekly snapshot authoritative forever.
+        // ChatGPT's browser source owns every window it reports. A partial provider response is
+        // merged by the endpoint, so either still-live window keeps the account snapshot intact.
         let authoritative_alive = self
             .quota_usage
             .get(tool_id)
-            .is_some_and(|q| q.authoritative && q.week_reset > now);
+            .is_some_and(|q| q.authoritative && (q.h5_reset > now || q.week_reset > now));
         if !authoritative_alive {
             let mut usage = usage;
             if let Some(provider) = self.quota_usage.get(tool_id) {
+                // Normal and Spark are sampled from different Codex sessions. A scan that sees
+                // only one must not erase the other still-live independent limit.
+                if usage.h5_reset <= 0 && provider.h5_reset > now {
+                    usage.h5_used = provider.h5_used;
+                    usage.h5_reset = provider.h5_reset;
+                }
+                if usage.week_reset <= 0 && provider.week_reset > now {
+                    usage.week_used = provider.week_used;
+                    usage.week_reset = provider.week_reset;
+                }
                 // A rollout fallback only owns quota windows. Account extras come from the
                 // browser and must survive local activity, even when the browser did not return
                 // a usable weekly window in the same sample.
@@ -641,7 +657,7 @@ impl Store {
             let delta = self
                 .usage
                 .record_model(&ev.tool_id, sid, total, ev.model.as_deref());
-            self.add_window_tokens(&ev.tool_id, delta);
+            self.add_window_tokens(&ev.tool_id, delta, ev.model.as_deref());
         }
         match ev.event_type.as_str() {
             "tool_connected" => {
@@ -885,7 +901,7 @@ impl Store {
 
     /// Every tool's quota reading, keyed by tool_id — independent of whether that tool is
     /// currently connected. `tools_snapshot` only lists tools that are running right now, but a
-    /// quota (like the token ledger) is a resident value: Codex's weekly percentage doesn't stop
+    /// quota (like the token ledger) is a resident value: Codex's Spark percentage doesn't stop
     /// existing because Codex isn't open. Readers that show resident values use this.
     pub fn quota_usage_snapshot(&self) -> HashMap<String, QuotaUsage> {
         self.quota_usage.clone()
@@ -1016,6 +1032,19 @@ mod tests {
         let got = &s.quota_usage_snapshot()["codex"];
         assert_eq!(got.week_used, 47.0);
         assert!(!got.authoritative);
+    }
+
+    #[test]
+    fn provider_wide_h5_also_blocks_local_fallback_while_live() {
+        let future = now_epoch() + 3600;
+        let mut s = Store::new();
+        let mut web = qu(40.0, future, 0.0, 0);
+        web.authoritative = true;
+        s.set_quota_usage("codex", Some(web));
+        s.set_quota_usage_fallback("codex", qu(91.0, future, 47.0, future + 86400));
+        let got = &s.quota_usage_snapshot()["codex"];
+        assert_eq!(got.h5_used, 40.0);
+        assert_eq!(got.week_used, 0.0);
     }
 
     #[test]

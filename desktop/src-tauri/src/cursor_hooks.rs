@@ -19,11 +19,13 @@ use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
 
 /// Registered events: task start, activity heartbeats, and completion — no gating events
-/// beyond beforeSubmitPrompt (see module docs).
-const STEPS: [&str; 5] = [
+/// beyond beforeSubmitPrompt (see module docs). afterAgentResponse is a completion fallback
+/// for clients that omit stop (for example, some queued or Cursor-compatible agent turns).
+const STEPS: [&str; 6] = [
     "beforeSubmitPrompt",
     "afterFileEdit",
     "afterShellExecution",
+    "afterAgentResponse",
     "stop",
     "sessionEnd",
 ];

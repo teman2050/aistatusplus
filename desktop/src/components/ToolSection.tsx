@@ -17,14 +17,19 @@ export function ToolSection({
   tool,
   tasks,
   network,
+  showQuotaWarnings = true,
 }: {
   tool: ToolInfo;
   tasks: TaskInfo[];
   network: NetworkStatus;
+  showQuotaWarnings?: boolean;
 }) {
   const style = { "--accent": toolAccent(tool.tool_id) } as CSSProperties;
-  // Approaching-limit warnings (Codex 5h / weekly), shown before the account is actually blocked.
-  const warnings = tool.quota_usage ? quotaWarnings(tool.quota_usage) : [];
+  // Approaching-limit warnings (ChatGPT normal / Spark), shown before the account is blocked.
+  const warnings =
+    showQuotaWarnings && tool.quota_usage
+      ? quotaWarnings(tool.quota_usage, Date.now(), tool.tool_id)
+      : [];
   // Quota exhaustion is tool-level: the whole account hit its limit, so hide all its tasks and
   // show one red quota row + countdown/reset time.
   // Network trouble is a separate signal, still shown under quota (otherwise the user can't tell

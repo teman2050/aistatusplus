@@ -201,6 +201,7 @@ function quotaRemainingPct(used: number): number {
 export function quotaWarnings(
   usage: QuotaUsage,
   now: number = Date.now(),
+  toolId: string = "",
 ): QuotaWarning[] {
   const warningFor = (
     key: QuotaWarning["key"],
@@ -217,8 +218,12 @@ export function quotaWarnings(
     if (reset) text += ` · ${reset}`;
     return { key, text, remainingPct: pct };
   };
-  const h5 = warningFor("h5", usage.h5_used, usage.h5_reset, "5h");
-  const weeklyLabel = t("q_weekly").replace(/\s*quota\b/i, "");
+  const h5Label = toolId === "codex" ? t("q_win_normal") : t("q_5h");
+  const weeklyLabel =
+    toolId === "codex"
+      ? t("q_win_spark")
+      : t("q_weekly").replace(/\s*quota\b/i, "");
+  const h5 = warningFor("h5", usage.h5_used, usage.h5_reset, h5Label);
   const weekly = warningFor("weekly", usage.week_used, usage.week_reset, weeklyLabel);
   if (weekly && weekly.remainingPct <= 0) return [weekly];
   return [h5, weekly].filter((w): w is QuotaWarning => w !== null);

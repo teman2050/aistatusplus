@@ -254,6 +254,8 @@ fn handle(req: &mut Request, store: &Arc<Mutex<Store>>) -> Resp {
             #[derive(serde::Deserialize)]
             struct Payload {
                 #[serde(default)]
+                session: Option<Win>,
+                #[serde(default)]
                 weekly: Option<Win>,
                 #[serde(default, rename = "resetCredits")]
                 reset_credits: Option<u32>,
@@ -271,7 +273,8 @@ fn handle(req: &mut Request, store: &Arc<Mutex<Store>>) -> Resp {
             };
             match serde_json::from_str::<Payload>(&body) {
                 Ok(p) => {
-                    if p.weekly.is_none()
+                    if p.session.is_none()
+                        && p.weekly.is_none()
                         && p.reset_credits.is_none()
                         && p.reset_credits_total_earned.is_none()
                     {
@@ -281,9 +284,10 @@ fn handle(req: &mut Request, store: &Arc<Mutex<Store>>) -> Resp {
                         );
                     }
                     if p
-                        .weekly
-                        .as_ref()
-                        .is_some_and(|weekly| !(0.0..=100.0).contains(&weekly.percent))
+                        .session
+                        .iter()
+                        .chain(p.weekly.iter())
+                        .any(|window| !(0.0..=100.0).contains(&window.percent))
                     {
                         return json_response(
                             400,
@@ -292,6 +296,11 @@ fn handle(req: &mut Request, store: &Arc<Mutex<Store>>) -> Resp {
                     }
                     let mut s = store.lock().unwrap();
                     let mut q = s.quota_usage_for("codex").unwrap_or_default();
+                    if let Some(session) = p.session {
+                        q.h5_used = session.percent;
+                        q.h5_reset = epoch(&session);
+                        q.authoritative = true;
+                    }
                     if let Some(weekly) = p.weekly {
                         q.week_used = weekly.percent;
                         q.week_reset = epoch(&weekly);
@@ -560,6 +569,10 @@ mod tests {
         let future = chrono::Utc::now() + chrono::Duration::days(5);
         let port = start(store.clone(), &[7951, 7953, 7957]).expect("bind a test port");
         let body = serde_json::json!({
+            "session": {
+                "percent": 64.0,
+                "resetsAt": (chrono::Utc::now() + chrono::Duration::hours(4)).to_rfc3339()
+            },
             "weekly": {
                 "percent": 27.5,
                 "resetsAt": future.to_rfc3339()
@@ -576,6 +589,8 @@ mod tests {
         assert_eq!(resp.status(), 200);
 
         let q = store.lock().unwrap().quota_usage_for("codex").unwrap();
+        assert_eq!(q.h5_used, 64.0);
+        assert!(q.h5_reset > chrono::Utc::now().timestamp());
         assert_eq!(q.week_used, 27.5);
         assert!(q.week_reset > chrono::Utc::now().timestamp());
         assert!(q.authoritative);
@@ -597,5 +612,35 @@ mod tests {
             27.5,
             "local rollout must not overwrite the provider-wide browser sample"
         );
+    }
+
+    #[test]
+    fn chatgpt_partial_window_push_preserves_the_other_window() {
+        let store = Arc::new(Mutex::new(Store::new()));
+        let future = chrono::Utc::now() + chrono::Duration::days(5);
+        let port = start(store.clone(), &[7961, 7963, 7967]).expect("bind a test port");
+        let post = |body: String| {
+            ureq::post(&format!("http://127.0.0.1:{port}/api/chatgpt-usage"))
+                .set("Content-Type", "application/json")
+                .send_string(&body)
+                .expect("POST chatgpt-usage")
+        };
+        post(serde_json::json!({
+            "session": {
+                "percent": 40,
+                "resetsAt": (chrono::Utc::now() + chrono::Duration::hours(4)).to_rfc3339()
+            },
+            "weekly": {"percent": 27.5, "resetsAt": future.to_rfc3339()}
+        }).to_string());
+        post(serde_json::json!({
+            "session": {
+                "percent": 0,
+                "resetsAt": (chrono::Utc::now() + chrono::Duration::hours(5)).to_rfc3339()
+            }
+        }).to_string());
+
+        let q = store.lock().unwrap().quota_usage_for("codex").unwrap();
+        assert_eq!(q.h5_used, 0.0);
+        assert_eq!(q.week_used, 27.5, "missing weekly must preserve the known value");
     }
 }

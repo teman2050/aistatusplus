@@ -402,6 +402,8 @@ function usage_quota_fold(string $dir, string $nodeId, array $body): void {
 //
 // 只接受明确的白名单字段：不保存 cookie、请求正文、任务内容或未知扩展字段。
 // 缺失字段不补零；0% + reset=0 是客户端的“没有这个窗口”，也不写成真实额度。
+const RESET_CREDIT_VALIDITY_SECONDS = 7 * 24 * 60 * 60;
+
 function quota_facts_file(string $dir, string $month): string {
     return $dir . '/quota-facts-' . $month . '.json';
 }
@@ -459,7 +461,17 @@ function quota_fact_payload(array $quota): array {
             $facts['reset_credits'] = $cards; // 0 is a real provider reading and must survive.
             if (array_key_exists('reset_credits_expire_at', $quota)) {
                 $expiry = quota_fact_int($quota['reset_credits_expire_at']);
-                if ($expiry !== null) $facts['reset_credits_expire_at'] = $expiry;
+                if ($expiry !== null) {
+                    $facts['reset_credits_expire_at'] = $expiry;
+                    // Reset credits are valid for seven days. Keep the inferred grant/reset
+                    // moment beside the provider expiry so the historical meaning survives even
+                    // after the live card disappears. The field name remains explicit about the
+                    // inference; this is not presented as a provider-supplied timestamp.
+                    if ($cards > 0 && $expiry >= RESET_CREDIT_VALIDITY_SECONDS) {
+                        $facts['reset_credits_inferred_at'] =
+                            $expiry - RESET_CREDIT_VALIDITY_SECONDS;
+                    }
+                }
             }
         }
     }
@@ -595,6 +607,250 @@ function quota_facts_fold(
     );
 }
 
+/// Build a chronological history of quota-window resets from immutable provider snapshots.
+/// A changed expiry is confirmation that the provider opened a new window. For 5h/week windows,
+/// the reset moment is derived from the new expiry and the provider-defined duration; the previous
+/// window's highest observed usage is retained so a reset can be shown as e.g. "40% → 0%".
+/// A large usage drop with the same expiry is retained separately as suspected, never confirmed.
+function quota_window_reset_history(string $dir): array {
+    $durations = ['h5' => 5 * 60 * 60, 'week' => 7 * 24 * 60 * 60, 'month' => 0];
+    $samples = [];
+    $files = glob($dir . '/quota-facts-*.json') ?: [];
+    sort($files, SORT_STRING);
+
+    foreach ($files as $file) {
+        if (!preg_match('/quota-facts-\d{4}-\d{2}\.json$/', basename($file))) continue;
+        foreach (load_json($file) as $day => $byNode) {
+            if (!usage_valid_day((string)$day) || !is_array($byNode)) continue;
+            foreach ($byNode as $nodeId => $byTool) {
+                if (!is_array($byTool)) continue;
+                foreach ($byTool as $toolId => $events) {
+                    $toolId = (string)$toolId;
+                    if (!usage_valid_id($toolId) || !is_array($events)) continue;
+                    foreach ($events as $event) {
+                        if (!is_array($event) || !is_array($event['facts'] ?? null)) continue;
+                        $facts = $event['facts'];
+                        $observedAt = quota_fact_int($event['observed_at'] ?? null);
+                        if ($observedAt === null || $observedAt <= 0) continue;
+                        foreach ($durations as $window => $duration) {
+                            $used = quota_fact_percent($facts[$window . '_used'] ?? null);
+                            $expiry = quota_fact_int($facts[$window . '_reset'] ?? null);
+                            if ($used === null || $expiry === null || $expiry <= 0) continue;
+                            $nodeName = trim((string)($event['node_name'] ?? ''));
+                            $samples[] = [
+                                'stream' => (string)$nodeId . '|' . $toolId . '|' . $window,
+                                'node' => $nodeName !== '' ? $nodeName : (string)$nodeId,
+                                'tool_id' => $toolId,
+                                'window' => $window,
+                                'duration' => $duration,
+                                'used' => $used,
+                                'expires_at' => $expiry,
+                                'observed_at' => $observedAt,
+                                'reset_credits' =>
+                                    quota_fact_int($facts['reset_credits'] ?? null, 10000),
+                                'reset_credits_total_earned' =>
+                                    quota_fact_int($facts['reset_credits_total_earned'] ?? null),
+                            ];
+                        }
+                    }
+                }
+            }
+        }
+    }
+    usort($samples, fn($a, $b) =>
+        ($a['observed_at'] <=> $b['observed_at'])
+        ?: strcmp($a['stream'], $b['stream'])
+        ?: ($a['expires_at'] <=> $b['expires_at'])
+    );
+
+    $states = [];
+    $rows = [];
+    foreach ($samples as $sample) {
+        $stream = $sample['stream'];
+        if (!isset($states[$stream])) {
+            $states[$stream] = [
+                'expires_at' => $sample['expires_at'],
+                'peak_used' => $sample['used'],
+                'peak_observed_at' => $sample['observed_at'],
+                'last_used' => $sample['used'],
+                'last_observed_at' => $sample['observed_at'],
+                'reset_credits' => $sample['reset_credits'],
+                'reset_credits_total_earned' => $sample['reset_credits_total_earned'],
+            ];
+            continue;
+        }
+        $state = $states[$stream];
+        // Ignore a stale response that moves a stream back to an already superseded expiry.
+        if ($sample['expires_at'] < $state['expires_at']) continue;
+        $expiryChanged = $sample['expires_at'] > $state['expires_at'];
+        $largeDrop = !$expiryChanged && $sample['used'] <= $state['last_used'] - 5.0;
+        if ($expiryChanged || $largeDrop) {
+            $confirmed = $expiryChanged;
+            $resetAt = $confirmed
+                ? ($sample['duration'] > 0
+                    ? $sample['expires_at'] - $sample['duration']
+                    : $state['expires_at'])
+                : $sample['observed_at'];
+            $key = $confirmed
+                ? 'confirmed|' . $sample['tool_id'] . '|' . $sample['window'] . '|' . $sample['expires_at']
+                : 'suspected|' . $sample['tool_id'] . '|' . $sample['window'] . '|'
+                    . $sample['expires_at'] . '|' . $sample['observed_at'];
+            if (!isset($rows[$key])) {
+                $rows[$key] = [
+                    'tool_id' => $sample['tool_id'],
+                    'window' => $sample['window'],
+                    'confirmed' => $confirmed,
+                    'reset_at' => $resetAt,
+                    'observed_at' => $sample['observed_at'],
+                    'used_before' => $state['peak_used'],
+                    'used_after' => $sample['used'],
+                    'recovered_pct' => max(0.0, $state['peak_used'] - $sample['used']),
+                    'before_observed_at' => $state['peak_observed_at'],
+                    'previous_expires_at' => $state['expires_at'],
+                    'expires_at' => $sample['expires_at'],
+                    'reset_credits_before' => $state['reset_credits'],
+                    'reset_credits_after' => $sample['reset_credits'],
+                    'total_earned_before' => $state['reset_credits_total_earned'],
+                    'total_earned_after' => $sample['reset_credits_total_earned'],
+                    'basis' => $confirmed
+                        ? ($sample['duration'] > 0
+                            ? 'new_expiry_minus_window'
+                            : 'previous_expiry')
+                        : 'usage_drop_same_expiry',
+                    'nodes' => [],
+                ];
+            } else {
+                $rows[$key]['used_before'] = max(
+                    $rows[$key]['used_before'],
+                    $state['peak_used']
+                );
+                $rows[$key]['used_after'] = min(
+                    $rows[$key]['used_after'],
+                    $sample['used']
+                );
+                $rows[$key]['recovered_pct'] = max(
+                    0.0,
+                    $rows[$key]['used_before'] - $rows[$key]['used_after']
+                );
+                $rows[$key]['observed_at'] = min(
+                    $rows[$key]['observed_at'],
+                    $sample['observed_at']
+                );
+            }
+            if ($sample['node'] !== '') $rows[$key]['nodes'][$sample['node']] = true;
+        }
+
+        if ($expiryChanged || $largeDrop) {
+            $state['expires_at'] = $sample['expires_at'];
+            $state['peak_used'] = $sample['used'];
+            $state['peak_observed_at'] = $sample['observed_at'];
+        } elseif ($sample['used'] >= $state['peak_used']) {
+            $state['peak_used'] = $sample['used'];
+            $state['peak_observed_at'] = $sample['observed_at'];
+        }
+        $state['last_used'] = $sample['used'];
+        $state['last_observed_at'] = $sample['observed_at'];
+        $state['reset_credits'] = $sample['reset_credits'];
+        $state['reset_credits_total_earned'] = $sample['reset_credits_total_earned'];
+        $states[$stream] = $state;
+    }
+
+    $out = [];
+    foreach ($rows as $row) {
+        $row['nodes'] = array_keys($row['nodes']);
+        sort($row['nodes'], SORT_NATURAL | SORT_FLAG_CASE);
+        $out[] = $row;
+    }
+    usort($out, fn($a, $b) =>
+        ($b['reset_at'] <=> $a['reset_at'])
+        ?: ((int)$b['confirmed'] <=> (int)$a['confirmed'])
+        ?: strcmp((string)$a['tool_id'], (string)$b['tool_id'])
+    );
+    return $out;
+}
+
+/// Return one row per distinct reset-credit expiry. Multiple computers can report the same account,
+/// and every percentage movement can append another facts snapshot, so tool + expiry is the stable
+/// dedupe key. Older ledgers predate reset_credits_inferred_at; derive the same value from expiry.
+function quota_reset_history(string $dir): array {
+    $files = glob($dir . '/quota-facts-*.json') ?: [];
+    sort($files, SORT_STRING);
+    $rows = [];
+
+    foreach ($files as $file) {
+        if (!preg_match('/quota-facts-\d{4}-\d{2}\.json$/', basename($file))) continue;
+        foreach (load_json($file) as $day => $byNode) {
+            if (!usage_valid_day((string)$day) || !is_array($byNode)) continue;
+            foreach ($byNode as $nodeId => $byTool) {
+                if (!is_array($byTool)) continue;
+                foreach ($byTool as $toolId => $events) {
+                    $toolId = (string)$toolId;
+                    if (!usage_valid_id($toolId) || !is_array($events)) continue;
+                    foreach ($events as $event) {
+                        if (!is_array($event) || !is_array($event['facts'] ?? null)) continue;
+                        $facts = $event['facts'];
+                        $expiry = quota_fact_int($facts['reset_credits_expire_at'] ?? null);
+                        $available = quota_fact_int($facts['reset_credits'] ?? null, 10000);
+                        if ($expiry === null || $expiry < RESET_CREDIT_VALIDITY_SECONDS
+                            || $available === null || $available <= 0) {
+                            continue;
+                        }
+                        $inferred = quota_fact_int($facts['reset_credits_inferred_at'] ?? null);
+                        $resetAt = $inferred !== null
+                            ? $inferred
+                            : $expiry - RESET_CREDIT_VALIDITY_SECONDS;
+                        $observedAt = quota_fact_int($event['observed_at'] ?? null) ?? 0;
+                        $key = $toolId . '|' . $expiry;
+                        if (!isset($rows[$key])) {
+                            $rows[$key] = [
+                                'tool_id' => $toolId,
+                                'reset_at' => $resetAt,
+                                'expires_at' => $expiry,
+                                'first_observed_at' => $observedAt,
+                                'available' => $available,
+                                'total_earned' => null,
+                                'nodes' => [],
+                                'inferred' => true,
+                                'validity_days' => 7,
+                            ];
+                        } else {
+                            if ($observedAt > 0
+                                && ($rows[$key]['first_observed_at'] <= 0
+                                    || $observedAt < $rows[$key]['first_observed_at'])) {
+                                $rows[$key]['first_observed_at'] = $observedAt;
+                            }
+                            $rows[$key]['available'] = max($rows[$key]['available'], $available);
+                        }
+                        $totalEarned =
+                            quota_fact_int($facts['reset_credits_total_earned'] ?? null);
+                        if ($totalEarned !== null) {
+                            $rows[$key]['total_earned'] = max(
+                                (int)($rows[$key]['total_earned'] ?? 0),
+                                $totalEarned
+                            );
+                        }
+                        $nodeName = trim((string)($event['node_name'] ?? ''));
+                        $nodeLabel = $nodeName !== '' ? $nodeName : (string)$nodeId;
+                        if ($nodeLabel !== '') $rows[$key]['nodes'][$nodeLabel] = true;
+                    }
+                }
+            }
+        }
+    }
+
+    $out = [];
+    foreach ($rows as $row) {
+        $row['nodes'] = array_keys($row['nodes']);
+        sort($row['nodes'], SORT_NATURAL | SORT_FLAG_CASE);
+        $out[] = $row;
+    }
+    usort($out, fn($a, $b) =>
+        ($b['reset_at'] <=> $a['reset_at'])
+        ?: strcmp((string)$a['tool_id'], (string)$b['tool_id'])
+    );
+    return $out;
+}
+
 // Allow the CLI regression test to load the real helper functions without entering HTTP routing.
 if (PHP_SAPI === 'cli' && getenv('AISP_RELAY_HELPER_TEST') === '1') return;
 
@@ -673,6 +929,30 @@ if ($method === 'POST' && $path === '/api/node/report') {
     }
     usage_names($dataDir, $id, $body);
     out(200, ['ok' => true, 'id' => $id]);
+}
+
+// ---- 重置时间历史（校验 access）----
+// GET /api/quota/reset-history?limit=100
+// reset_at is explicitly inferred from the provider expiry minus its seven-day validity.
+if ($method === 'GET' && $path === '/api/quota/reset-history') {
+    if (!access_ok($cfg, $token)) out(401, ['ok' => false, 'error' => 'unauthorized']);
+    $limit = (int)($_GET['limit'] ?? 100);
+    if ($limit < 1) $limit = 1;
+    if ($limit > 500) $limit = 500;
+    $windowEvents = quota_window_reset_history($dataDir);
+    $creditEvents = quota_reset_history($dataDir);
+    $total = count($windowEvents) + count($creditEvents);
+    out(200, [
+        'ok' => true,
+        'v' => $V,
+        'total' => $total,
+        'window_total' => count($windowEvents),
+        'credit_total' => count($creditEvents),
+        'window_events' => array_slice($windowEvents, 0, $limit),
+        'credit_events' => array_slice($creditEvents, 0, $limit),
+        // Compatibility for older boards that only know the reset-credit event list.
+        'events' => array_slice($creditEvents, 0, $limit),
+    ]);
 }
 
 // ---- token 用量日序列（校验 access）----

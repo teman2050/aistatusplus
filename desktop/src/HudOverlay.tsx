@@ -18,6 +18,7 @@ import {
 import type { QuotaEntry, QuotaWindowKey, UsageTotals } from "./core/aggregate";
 import { useConfig } from "./core/config";
 import { hudCssToLogicalScale } from "./core/hudSizing";
+import { t } from "./core/i18n";
 import { toolAccent } from "./core/status";
 import {
   isEquivalentUsageTool,
@@ -151,8 +152,14 @@ function quotaColor(remaining: number): string {
   return "#3FCF8E";
 }
 
-function windowLabel(key: QuotaWindowKey): string {
-  return key === "h5" ? "5h" : key === "weekly" ? "周" : "月";
+function windowLabel(toolId: string, key: QuotaWindowKey): string {
+  if (key === "h5") {
+    return toolId === "codex" ? t("q_win_normal") : t("q_win_h5");
+  }
+  if (key === "weekly") {
+    return toolId === "codex" ? t("q_win_spark") : t("q_win_weekly");
+  }
+  return t("q_win_month");
 }
 
 function compactReset(reset: number): string {
@@ -382,8 +389,11 @@ function QuotaDetail({ quota }: { quota: QuotaEntry[] }) {
                 const remaining = window.remaining;
                 const color = quotaColor(remaining);
                 return (
-                  <span className="hud-quota-row" key={`${entry.toolId}:${window.key}:${index}`}>
-                    <span className="hud-window-name">{windowLabel(window.key)}</span>
+                  <span
+                    className="hud-quota-row"
+                    key={`${entry.toolId}:${window.key}:${index}`}
+                  >
+                    <span className="hud-window-name">{windowLabel(entry.toolId, window.key)}</span>
                     <span className="hud-progress">
                       <i style={{ width: `${Math.max(2, remaining)}%`, background: color }} />
                     </span>
@@ -697,7 +707,7 @@ export default function HudOverlay() {
                   <strong style={{ color }}>{remaining === null ? "—" : `${remaining}%`}</strong>
                   <span className="hud-cell-label">
                     <b style={{ color: entry?.accent ?? toolAccent(id) }}>{TOOL_BADGES[id] ?? id.slice(0, 3).toUpperCase()}</b>
-                    <i>{window ? windowLabel(window.key) : "—"}</i>
+                    <i>{window ? windowLabel(id, window.key) : "—"}</i>
                   </span>
                 </div>
               );
