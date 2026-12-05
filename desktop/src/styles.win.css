@@ -376,6 +376,19 @@
   font-weight: 600;
 }
 
+.board.win.full .full-reset-cards {
+  font-family: inherit;
+  font-size: 7px;
+  font-weight: 400;
+  line-height: 1.2;
+  margin: 4px 0 0 4.5px;
+  padding: 3px 4px;
+}
+.board.win.full .full-reset-cards summary,
+.board.win.full .full-reset-card-info { font-size: inherit; font-weight: 400; }
+.board.win.full .full-reset-cards b { font-size: inherit; font-weight: 600; }
+.board.win.full .full-reset-card-info { gap: 3px 5px; padding-top: 4px; }
+
 /* Windows full-view typography contract. Token usage is the visual baseline: every repeated
    information level uses one font/size/weight/color across tasks, quota and usage. */
 .board.win.full .tool-name,

@@ -150,7 +150,7 @@ const GLYPHS={running:"▶",waiting:"?",error:"×",done_event:"✓",paused:"‖"
 const BADGE_ORDER=["error","waiting","paused","running","stale","done_event"];
 const TOOL_ACCENTS={claude_code:"#d97757",codex:"#727bf7",cursor:"#9b9ea6"};
 const toolAccent=id=>TOOL_ACCENTS[id]||"#6b6e75";
-const TOOL_NAMES={claude_code:"Claude Code",codex:"ChatGPT",cursor:"Cursor"};
+const TOOL_NAMES={claude_code:"Claude Code",codex:"ChatGPT",cursor:"Grok Build"};
 const normalizedTools=tools=>(Array.isArray(tools)?tools:[]).map(tool=>({...tool,tool_name:TOOL_NAMES[tool.tool_id]||tool.tool_name||tool.tool_id}));
 function taskText(t){if(t.visible_status==="stale")return T.lost;if(t.visible_status==="paused")return T.q_throttled;if(t.summary)return t.summary;if(t.visible_status==="running")return T.working;if(t.visible_status==="waiting")return T.waiting_input;if(t.visible_status==="error")return T.failed;return"";}
 function formatTokens(n){if(n==null)return"";if(n>=1e6)return(n/1e6).toFixed(1)+"m";if(n>=1e3)return(n/1e3).toFixed(1)+"k";return String(n);}

@@ -33,6 +33,8 @@ export interface QuotaWindow {
 }
 
 export interface QuotaEntry {
+  additionalLimits?: Array<{ id: string; label: string; used: number; reset: number }>;
+  limitsUpdatedAt?: number;
   toolId: string;
   toolName: string;
   accent: string;
@@ -40,6 +42,8 @@ export interface QuotaEntry {
   blocked?: { hint: string; reset: number; weekly: boolean };
   promotionalCredit?: string;
   resetCredits?: number;
+  resetCreditCards?: Array<{ granted_at: number; expires_at: number }>;
+  resetCreditsTotalEarned?: number;
   resetCreditsExpireAt?: number;
 }
 
@@ -268,7 +272,15 @@ export function aggregateQuota(
         typeof usage?.reset_credits === "number" && Number.isFinite(usage.reset_credits)
           ? Math.max(0, Math.floor(usage.reset_credits))
           : undefined;
-      const hasExtras = promotionalCredit !== undefined || resetCredits !== undefined;
+      const resetCreditsTotalEarned =
+        typeof usage?.reset_credits_total_earned === "number" && Number.isSafeInteger(usage.reset_credits_total_earned) && usage.reset_credits_total_earned >= 0
+          ? usage.reset_credits_total_earned : undefined;
+      const additionalLimits = (usage?.additional_limits ?? []).filter((limit) =>
+        typeof limit.label === "string" && Number.isFinite(limit.used) && limit.used >= 0 && limit.used <= 100 &&
+        Number.isFinite(limit.reset) && quotaWindowVisible(limit.used, limit.reset, now));
+      const limitsTime = usage?.limits_updated_at ?? 0;
+      const limitsFresh = limitsTime > 0 && limitsTime * 1000 >= now - 3600000;
+      const hasExtras = promotionalCredit !== undefined || resetCredits !== undefined || resetCreditsTotalEarned !== undefined || (limitsFresh && additionalLimits.length > 0);
       if (!blockedHint && h5Live < 0 && weekLive < 0 && monthLive < 0 && !hasExtras) continue;
 
       let slot = byTool.get(toolId);
@@ -288,6 +300,10 @@ export function aggregateQuota(
         byTool.set(toolId, slot);
       }
       slot.entry.toolName = toolName(toolId, tool?.tool_name);
+      if (limitsFresh && limitsTime >= (slot.entry.limitsUpdatedAt ?? 0)) {
+        slot.entry.additionalLimits = additionalLimits;
+        slot.entry.limitsUpdatedAt = limitsTime;
+      }
       slot.h5 = mergeWindow(
         { used: h5Live, reset: h5Reset, tokens: usage?.h5_tokens ?? 0 },
         slot.h5,
@@ -305,6 +321,10 @@ export function aggregateQuota(
         slot.extrasUpdatedAt = extrasUpdatedAt;
         slot.entry.promotionalCredit = promotionalCredit;
         slot.entry.resetCredits = resetCredits;
+        slot.entry.resetCreditCards = (resetCredits === 0 ? [] : usage?.reset_credit_cards ?? []).filter(card =>
+          Number.isSafeInteger(card.granted_at) && card.granted_at >= 0 && Number.isSafeInteger(card.expires_at) && card.expires_at >= 0 &&
+          (card.expires_at === 0 || card.expires_at * 1000 > now));
+        slot.entry.resetCreditsTotalEarned = resetCreditsTotalEarned;
         slot.entry.resetCreditsExpireAt = usage?.reset_credits_expire_at ?? 0;
       }
 
@@ -339,6 +359,8 @@ export function aggregateQuota(
       !entry.blocked &&
       entry.promotionalCredit === undefined &&
       entry.resetCredits === undefined
+      && entry.resetCreditsTotalEarned === undefined
+      && !entry.additionalLimits?.length
     ) {
       continue;
     }

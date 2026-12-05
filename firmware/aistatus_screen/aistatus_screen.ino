@@ -477,7 +477,7 @@ void connectWiFi(){
 String knownToolName(const String& id){
   if(id=="claude_code")return "Claude Code";
   if(id=="codex")return "ChatGPT";
-  if(id=="cursor")return "Cursor";
+  if(id=="cursor")return "Grok Build";
   return id;
 }
 bool parseNodes(const String& payload){

@@ -103,6 +103,39 @@ function node(over: Partial<NodeSnapshot> = {}): NodeSnapshot {
 }
 
 describe("aggregateQuota", () => {
+  it("keeps live card dates separate from the authoritative count and hides expired details", () => {
+    const current = node({quota_usage:{codex:{h5_used:0,h5_reset:0,week_used:0,week_reset:0,reset_credits:3,
+      reset_credit_cards:[{granted_at:100,expires_at:NOW/1000+86400},{granted_at:50,expires_at:NOW/1000-1}]}}});
+    const result=aggregateQuota([current],NOW)[0];
+    expect(result.resetCredits).toBe(3);
+    expect(result.resetCreditsTotalEarned).toBeUndefined();
+    expect(result.resetCreditCards).toEqual([{granted_at:100,expires_at:NOW/1000+86400}]);
+  });
+  it("keeps cumulative card counts when availability is unknown and takes the latest device sample", () => {
+    const sample = (time: number, total: number) => node({ quota_usage: { codex: {
+      h5_used: 0, h5_reset: 0, week_used: 0, week_reset: 0,
+      reset_credits_total_earned: total, extras_updated_at: time,
+    } } });
+    const result = aggregateQuota([sample(200, 0), sample(100, 9)], NOW);
+    expect(result).toHaveLength(1);
+    expect(result[0].resetCredits).toBeUndefined();
+    expect(result[0].resetCreditsTotalEarned).toBe(0);
+  });
+  it("retains the latest independent pool without summing machines and hides stale samples", () => {
+    const sample = (time: number, used: number) => node({ quota_usage: { cursor: {
+      h5_used: 0, h5_reset: 0, week_used: 0, week_reset: 0,
+      limits_updated_at: time,
+      additional_limits: [{ id: "other_models", label: "Other Models", used, reset: 0 }],
+    } } });
+    const old = sample(NOW / 1000 - 60, 95);
+    const fresh = sample(NOW / 1000, 12.5);
+    for (const nodes of [[old, fresh], [fresh, old]]) {
+      const result = aggregateQuota(nodes, NOW);
+      expect(result[0].windows).toEqual([]);
+      expect(result[0].additionalLimits?.[0].used).toBe(12.5);
+    }
+    expect(aggregateQuota([fresh], NOW + 3601000)).toEqual([]);
+  });
   it("shows one entry per AI no matter how many machines report it", () => {
     const usage = { h5_used: 40, h5_reset: epoch("2026-07-16T15:00:00+08:00"), week_used: 10, week_reset: 0 };
     const nodes = [
@@ -332,7 +365,7 @@ describe("aggregateQuota", () => {
     const ids = ["claude_code", "codex", "cursor"];
     const out = aggregateQuota([node({ tools: [] })], NOW, ids);
     expect(out.map((e) => e.toolId)).toEqual(ids);
-    expect(out.map((e) => e.toolName)).toEqual(["Claude Code", "ChatGPT", "Cursor"]);
+    expect(out.map((e) => e.toolName)).toEqual(["Claude Code", "ChatGPT", "Grok Build"]);
     expect(out.every((e) => e.windows.length === 0 && !e.blocked)).toBe(true);
   });
 
@@ -467,7 +500,7 @@ describe("aggregateUsage", () => {
     expect(out.tools.map((t) => t.id)).toEqual(["claude_code", "cursor"]);
     const cursor = out.tools[1];
     expect(cursor.known).toBe(false);
-    expect(cursor.name).toBe("Cursor"); // not the raw id
+    expect(cursor.name).toBe("Grok Build");
   });
 
   it("keeps provider order regardless of monthly usage", () => {
@@ -745,6 +778,7 @@ describe("FullBoard blocked quota rendering", () => {
             h5_reset: 0,
             week_used: 0,
             week_reset: 0,
+            promotional_credit: "$88.00",
             reset_credits: 1,
             reset_credits_expire_at: epoch("2026-08-09T12:00:00+08:00"),
             extras_updated_at: 200,
@@ -757,10 +791,12 @@ describe("FullBoard blocked quota rendering", () => {
           toolsEnabled: { claude_code: true, codex: true, cursor: false },
         }),
       );
-      expect(html).toContain("促销额度");
+      expect(html).toContain("用量余额");
       expect(html).toContain("$102.30");
+      expect(html).toContain("$88.00");
       expect(html).toContain("重置卡");
-      expect(html).toContain("有效期");
+      expect(html).toContain("最近到期");
+      expect(html).toContain('<details class="full-reset-cards"');
       expect(html).toContain("8/9");
     } finally {
       vi.useRealTimers();

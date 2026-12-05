@@ -263,8 +263,29 @@ pub struct ToolView {
 /// so dropping it on restart would blank the board until the next sync happens to land. Each
 /// window carries its own reset epoch, so a restored reading stays truthful until that moment
 /// passes, and readers hide a window once its reset is behind them.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AdditionalQuotaLimit {
+    pub id: String,
+    pub label: String,
+    pub used: f64,
+    pub reset: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ResetCreditCard {
+    pub granted_at: i64,
+    pub expires_at: i64,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct QuotaUsage {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reset_credit_cards: Vec<ResetCreditCard>,
+    /// Independent constraints that cannot fit the legacy hardware summary slots.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub additional_limits: Vec<AdditionalQuotaLimit>,
+    #[serde(default)]
+    pub limits_updated_at: i64,
     pub h5_used: f64,
     pub h5_reset: i64,
     pub week_used: f64,
@@ -347,11 +368,11 @@ pub struct TaskView {
     pub updated_at: String,
 }
 
-fn display_name(tool_id: &str) -> String {
+pub(crate) fn display_name(tool_id: &str) -> String {
     match tool_id {
         "claude_code" => "Claude Code".to_string(),
         "codex" => "ChatGPT".to_string(),
-        "cursor" => "Cursor".to_string(),
+        "cursor" => "Grok Build".to_string(),
         other => {
             let mut chars = other.chars();
             match chars.next() {
@@ -396,11 +417,15 @@ fn load_quota(dir: &Path) -> HashMap<String, QuotaUsage> {
     let now = now_epoch();
     let alive = |reset: i64| reset > 0 && reset > now;
     map.retain(|_, q| {
+        q.additional_limits.retain(|limit| {
+            q.limits_updated_at >= now - 3600 && (limit.reset == 0 || alive(limit.reset))
+        });
         alive(q.h5_reset)
             || alive(q.week_reset)
             || alive(q.month_reset)
             || alive(q.reset_credits_expire_at)
             || q.reset_credits_total_earned.is_some()
+            || !q.additional_limits.is_empty()
             || (q.extras_updated_at > 0 && q.extras_updated_at >= now - 24 * 60 * 60)
     });
     map
@@ -567,6 +592,10 @@ impl Store {
         if !authoritative_alive {
             let mut usage = usage;
             if let Some(provider) = self.quota_usage.get(tool_id) {
+                if provider.limits_updated_at > now - 3600 {
+                    usage.additional_limits = provider.additional_limits.clone();
+                    usage.limits_updated_at = provider.limits_updated_at;
+                }
                 // Normal and Spark are sampled from different Codex sessions. A scan that sees
                 // only one must not erase the other still-live independent limit.
                 if usage.h5_reset <= 0 && provider.h5_reset > now {
@@ -593,6 +622,7 @@ impl Store {
                     provider.reset_credits_expire_at > now
                         || (provider.reset_credits_expire_at <= 0 && extras_fresh);
                 if reset_credits_live {
+                    usage.reset_credit_cards = provider.reset_credit_cards.clone();
                     usage.reset_credits = provider.reset_credits;
                     usage.reset_credits_expire_at = provider.reset_credits_expire_at;
                 }
@@ -1013,6 +1043,22 @@ mod tests {
         fresh.attach_usage(&dir);
         assert!(fresh.quota_usage_snapshot().contains_key("codex"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn independent_only_limits_survive_restart_but_stale_limits_do_not() {
+        let dir = temp_dir("independent-limits");
+        let mut q = QuotaUsage {
+            additional_limits: vec![AdditionalQuotaLimit { id: "other_models".into(), label: "Other Models".into(), used: 27.5, reset: 0 }],
+            limits_updated_at: now_epoch(),
+            ..Default::default()
+        };
+        save_quota(&dir, &HashMap::from([("cursor".to_string(), q.clone())]));
+        assert_eq!(load_quota(&dir).get("cursor").unwrap().additional_limits, q.additional_limits);
+        q.limits_updated_at = now_epoch() - 3601;
+        save_quota(&dir, &HashMap::from([("cursor".to_string(), q)]));
+        assert!(load_quota(&dir).is_empty());
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

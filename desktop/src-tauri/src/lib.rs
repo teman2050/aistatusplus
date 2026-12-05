@@ -2,10 +2,12 @@ mod claude;
 mod claude_equivalent;
 mod claude_hooks;
 mod codex;
+mod codex_cards;
 mod codex_notify;
 mod config;
 mod cursor_hooks;
 mod device;
+mod grok_usage;
 mod hook_client;
 mod net;
 mod relay_client;
@@ -479,6 +481,8 @@ pub fn run() {
             claude::start(store.clone());
             claude_equivalent::start(store.clone(), dir);
             codex::start(store.clone());
+            codex_cards::start(store.clone());
+            grok_usage::start(store.clone());
             device::apply(
                 store.clone(),
                 config.device_api,

@@ -17,11 +17,13 @@
 #include <WiFiClientSecure.h>
 #include <HTTPClient.h>
 #include <ArduinoJson.h>
+#include <Preferences.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 #include <freertos/task.h>
 #include <esp_system.h>
 #include <esp_heap_caps.h>
+#include <sys/time.h>
 #include <time.h>
 #include <utility>
 #include "user_config.h"
@@ -29,7 +31,7 @@
 #ifndef RELAY_ROOT_CA
 #define RELAY_ROOT_CA AISTATUS_ISRG_ROOT_X1
 #endif
-#define AISTATUS_VERSION "1.1.36"
+#define AISTATUS_VERSION "1.1.41"
 #ifndef USE_CJK_FONT
 #define USE_CJK_FONT 1
 #endif
@@ -250,6 +252,100 @@ bool parseClock(const String& s0,int& h,int& m){
 }
 bool clockReady(){ return time(nullptr) > 1700000000; }  // NTP 对上了吗
 
+// TLS 证书校验需要一个大致可信的系统时间。很多代理/访客网络会拦截 UDP 123，
+// 因此不能把首次 HTTPS 完全绑死在 NTP 上：先用编译时间或上次经过 HTTPS 验证的
+// Date 响应头引导时钟，联网后仍由 SNTP 和 HTTPS Date 持续校准。
+const time_t CLOCK_READY_EPOCH=1700000000;
+const time_t CLOCK_PERSIST_INTERVAL=12*3600;
+bool g_sntpStarted=false;
+time_t g_persistedClock=0;
+
+int clockMonth(const char* month){
+  static const char* names="JanFebMarAprMayJunJulAugSepOctNovDec";
+  const char* found=strstr(names,month);
+  return found?(int)((found-names)/3)+1:0;
+}
+
+// Gregorian UTC date -> Unix epoch days. This avoids changing TZ_INFO while parsing HTTP GMT.
+int64_t clockDaysFromCivil(int year,unsigned month,unsigned day){
+  year-=month<=2;
+  const int era=(year>=0?year:year-399)/400;
+  const unsigned yoe=(unsigned)(year-era*400);
+  const unsigned doy=(153*(month+(month>2?-3:9))+2)/5+day-1;
+  const unsigned doe=yoe*365+yoe/4-yoe/100+doy;
+  return (int64_t)era*146097+(int64_t)doe-719468;
+}
+
+bool makeUtcEpoch(int year,int month,int day,int hour,int minute,int second,time_t& epoch){
+  if(year<2023 || month<1 || month>12 || day<1 || day>31 || hour<0 || hour>23 || minute<0 || minute>59 || second<0 || second>60)return false;
+  epoch=(time_t)(clockDaysFromCivil(year,(unsigned)month,(unsigned)day)*86400LL+hour*3600LL+minute*60LL+second);
+  return epoch>CLOCK_READY_EPOCH;
+}
+
+time_t firmwareBuildEpoch(){
+  char monthName[4]={0}; int day=0,year=0,hour=0,minute=0,second=0;
+  if(sscanf(__DATE__,"%3s %d %d",monthName,&day,&year)!=3 || sscanf(__TIME__,"%d:%d:%d",&hour,&minute,&second)!=3)return 0;
+  time_t epoch=0;
+  return makeUtcEpoch(year,clockMonth(monthName),day,hour,minute,second,epoch)?epoch:0;
+}
+
+bool parseHttpDate(const String& value,time_t& epoch){
+  char weekday[4]={0},monthName[4]={0},zone[4]={0};
+  int day=0,year=0,hour=0,minute=0,second=0;
+  if(sscanf(value.c_str(),"%3[^,], %d %3s %d %d:%d:%d %3s",weekday,&day,monthName,&year,&hour,&minute,&second,zone)!=8)return false;
+  if(strcmp(zone,"GMT")!=0)return false;
+  return makeUtcEpoch(year,clockMonth(monthName),day,hour,minute,second,epoch);
+}
+
+void setTrustedClock(time_t epoch,const char* source){
+  if(epoch<=CLOCK_READY_EPOCH)return;
+  struct timeval tv={(long)epoch,0};
+  settimeofday(&tv,nullptr);
+  Serial.printf("[AISP][%lu][CLOCK] action=set source=%s epoch=%lld\n",millis(),source,(long long)epoch);
+}
+
+void loadClockSeed(){
+  Preferences prefs;
+  if(prefs.begin("aisp-clock",true)){
+    g_persistedClock=(time_t)prefs.getULong64("verified",0);
+    prefs.end();
+  }
+  time_t build=firmwareBuildEpoch();
+  time_t seed=g_persistedClock>build?g_persistedClock:build;
+  setTrustedClock(seed,g_persistedClock>=build&&g_persistedClock>CLOCK_READY_EPOCH?"persisted_https":"firmware_build");
+}
+
+void persistTrustedClock(time_t epoch){
+  if(epoch<=CLOCK_READY_EPOCH || (g_persistedClock>0 && epoch-g_persistedClock<CLOCK_PERSIST_INTERVAL))return;
+  Preferences prefs;
+  if(!prefs.begin("aisp-clock",false))return;
+  size_t written=prefs.putULong64("verified",(uint64_t)epoch);
+  prefs.end();
+  if(written){
+    g_persistedClock=epoch;
+    Serial.printf("[AISP][%lu][CLOCK] action=persist source=verified_https epoch=%lld\n",millis(),(long long)epoch);
+  }
+}
+
+void applyVerifiedHttpDate(const String& value){
+  time_t epoch=0;
+  if(!parseHttpDate(value,epoch)){
+    Serial.printf("[AISP][%lu][CLOCK] action=https_date_invalid value=%s\n",millis(),value.c_str());
+    return;
+  }
+  time_t before=time(nullptr);
+  if(before<=CLOCK_READY_EPOCH || llabs((long long)before-(long long)epoch)>2)setTrustedClock(epoch,"verified_https");
+  persistTrustedClock(epoch);
+}
+
+void startSntp(const char* reason){
+  if(g_sntpStarted || WiFi.status()!=WL_CONNECTED)return;
+  // 优先使用在中国网络通常可直连的服务；一次配置三个服务器，让 lwIP 自己退避和切换。
+  configTzTime(TZ_INFO,"ntp.aliyun.com","time.cloudflare.com","pool.ntp.org");
+  g_sntpStarted=true;
+  Serial.printf("[AISP][%lu][CLOCK] action=sntp_start reason=%s\n",millis(),reason);
+}
+
 // 到恢复时刻还剩几分钟。返回 -1 = 算不了（没对上时、或恢复时刻不是个钟点）。
 // 恢复时刻只有「时:分」没有日期：今天的该时刻若还没到，就是它（周配额可以远到 8h 开外，别乱冻）。
 // 只有当它今天已经过去、不得不滚到明天时才要小心：5h 窗口的恢复不可能在 6h 开外，
@@ -395,7 +491,7 @@ bool g_k4LongHandled=false;
 String shortToolName(const String& id){
   if(id=="claude_code")return "CC";
   if(id=="codex")return "GPT";
-  if(id=="cursor")return "CUR";
+  if(id=="cursor")return "GRK";
   String s=id; s.toUpperCase(); return clipW(s,24);
 }
 
@@ -681,11 +777,14 @@ void markerOn(int cx,int cy,uint16_t col,uint8_t d,uint16_t bg){
 bool primaryQuota(const QuotaTool& q,double& used,long& reset,long long& tok,String& window){
   if(q.id=="claude_code"){ used=q.sesUsed; reset=q.sesReset; tok=q.sesTok; window="5h"; }
   else if(q.id=="codex"){ used=q.sesUsed; reset=q.sesReset; tok=q.sesTok; window="正常"; }
-  else if(q.id=="cursor"){ used=q.monUsed; reset=q.monReset; tok=q.monTok; window="月"; }
+  else if(q.id=="cursor"){
+    if(quotaWindowVisible(q.wkUsed,q.wkReset)){ used=q.wkUsed; reset=q.wkReset; tok=q.wkTok; window="周"; }
+    else { used=q.monUsed; reset=q.monReset; tok=q.monTok; window="月"; }
+  }
   else if(q.sesUsed>=0){ used=q.sesUsed; reset=q.sesReset; tok=q.sesTok; window="5h"; }
   else if(q.wkUsed>=0){ used=q.wkUsed; reset=q.wkReset; tok=q.wkTok; window="周"; }
   else { used=q.monUsed; reset=q.monReset; tok=q.monTok; window="月"; }
-  return used>=0;
+  return q.id=="cursor"?quotaWindowVisible(used,reset):used>=0;
 }
 
 void drawArcStroke(int cx,int cy,int radius,float startDeg,float endDeg,uint16_t color){
@@ -742,7 +841,12 @@ void drawSummaryQuota(){
     drawSummaryGauge(123,g_quota[codex],g_quota[codex].sesUsed,"正常");
     drawSummaryGauge(197,g_quota[codex],g_quota[codex].wkUsed,"Spark");
   }
-  if(cursor>=0)drawSummaryGauge(271,g_quota[cursor],g_quota[cursor].monUsed,"月");
+  if(cursor>=0){
+    const QuotaTool& q=g_quota[cursor];
+    const bool weekly=quotaWindowVisible(q.wkUsed,q.wkReset);
+    const double used=weekly?q.wkUsed:quotaWindowVisible(q.monUsed,q.monReset)?q.monUsed:-1;
+    drawSummaryGauge(271,q,used,weekly?"周":"月");
+  }
 }
 
 void drawSummaryTasks(){
@@ -838,11 +942,13 @@ void drawQuotaCard(const QuotaTool& q,int y){
   lcd.fillRoundRect(x+8,y+14,3,30,2,q.accent);
   if(q.id=="codex"){
     useCjkFont(); lcd.setTextColor(C_FG,C_CARD); lcd.setCursor(x+QUOTA_TEXT_X,y+5); lcd.print("ChatGPT");
-    useSmallCjkFont(); lcd.setTextColor(C_DIM2,C_CARD); lcd.setCursor(x+116,y+8); lcd.print("双配额");
-    if(q.resetCredits>=0){
-      String cards="卡 "+String(q.resetCredits);
-      lcd.setCursor(x+w-10-lcd.textWidth(cards),y+8); lcd.print(cards);
-    }
+    useSmallCjkFont(); lcd.setTextColor(C_DIM2,C_CARD);
+    // ChatGPT has two fixed quota rows, so account balance belongs in the title strip rather
+    // than a third metric row. Keep the provider string intact and clip only to this strip.
+    String header=q.promotionalCredit.length()?String("余额 ")+q.promotionalCredit:String("双配额");
+    if(q.resetCredits>=0)header+=" · 卡 "+String(q.resetCredits);
+    const int headerX=x+116,headerW=x+w-10-headerX;
+    lcd.setCursor(headerX,y+8); lcd.print(clipCurrentFont(header,headerW));
     drawChatGPTQuotaMetric(q,x+18,y+29,"正常",q.sesUsed,q.sesReset,false);
     drawChatGPTQuotaMetric(q,x+18,y+54,"Spark",q.wkUsed,q.wkReset,true);
     useCjkFont();
@@ -1097,7 +1203,7 @@ void connectWiFi(){
   unsigned long s=millis(); while(WiFi.status()!=WL_CONNECTED && millis()-s<15000){ delay(400); Serial.print("."); } Serial.println();
   if(WiFi.status()==WL_CONNECTED){
     g_wifiReconnectAttempts=0;
-    configTzTime(TZ_INFO,"pool.ntp.org","ntp.aliyun.com","time.cloudflare.com");  // 配额倒计时要靠它
+    startSntp("wifi_connected");  // 配额倒计时和 TLS 精确时间继续由后台 SNTP 校准
     Serial.printf("[AISP][%lu][WIFI] action=connected elapsed_ms=%lu ip=%s rssi=%d heap=%u\n",millis(),millis()-started,WiFi.localIP().toString().c_str(),WiFi.RSSI(),ESP.getFreeHeap());
     drawMsg("WiFi OK",WiFi.localIP().toString(),C_GREEN); delay(600);
   } else {
@@ -1114,6 +1220,7 @@ void restartWiFiRadio(){
   g_transportRecoveryPending=false; g_wifiReconnectAttempts=0; g_transportFailures=0; g_fetchFailures=0;
   g_lastFailureKind=FAIL_NONE; g_failureKindStreak=0;
   g_syncState="重连中";
+  g_sntpStarted=false;
   if(lastScreen=="VIEW"){ lcd.startWrite(); drawSummaryStatus(); lcd.endWrite(); }
   else if(!lastScreen.startsWith("ERR:")) drawMsg("WiFi","正在重新连接",C_YELLOW);
   WiFi.setAutoReconnect(false); WiFi.disconnect(true,false); delay(250);
@@ -1143,7 +1250,7 @@ void requestManualReconnect(){
 String knownToolName(const String& id){
   if(id=="claude_code")return "Claude Code";
   if(id=="codex")return "ChatGPT";
-  if(id=="cursor")return "Cursor";
+  if(id=="cursor")return "Grok Build";
   return id;
 }
 
@@ -1225,7 +1332,7 @@ bool parseNodes(const String& payload){
   // 与桌面完整视图一致：三种常驻配额始终保留固定位置；缺数时诚实显示「暂无数据」。
   addQuota("claude_code","Claude Code",C_ACC_CLA);
   addQuota("codex","ChatGPT",C_ACC_COD);
-  addQuota("cursor","Cursor",C_ACC_CUR);
+  addQuota("cursor","Grok Build",C_ACC_CUR);
   for(JsonObject n : doc["nodes"].as<JsonArray>()){
     if(g_nodeCount>=MAX_NODES) break;
     Node& nd=g_nodes[g_nodeCount];
@@ -1241,7 +1348,7 @@ bool parseNodes(const String& payload){
       tl.wkPct=-1; tl.sesPct=-1; tl.monPct=-1; tl.wkReset=0; tl.sesReset=0; tl.monReset=0;
       tl.sesTok=0; tl.wkTok=0; tl.monTok=0;
       JsonObject qu=t["quota_usage"];
-      if(!qu.isNull()){
+      if(nd.online && !qu.isNull()){
         if((double)(qu["week_used"]|(-1.0)) >= 0){ tl.wkPct=(double)(qu["week_used"]|0.0); tl.wkReset=qu["week_reset"]|0; }
         if((double)(qu["h5_used"]|(-1.0)) >= 0){ tl.sesPct=(double)(qu["h5_used"]|0.0); tl.sesReset=qu["h5_reset"]|0; }
         if((double)(qu["month_used"]|(-1.0)) >= 0){ tl.monPct=(double)(qu["month_used"]|0.0); tl.monReset=qu["month_reset"]|0; }
@@ -1251,8 +1358,9 @@ bool parseNodes(const String& payload){
         if(tl.sesPct==0 && tl.sesReset==0) tl.sesPct=-1;
         if(tl.monPct==0 && tl.monReset==0) tl.monPct=-1;
       }
-      // 离线节点仍保留最近一次上报的额度；完全没有 quota/quota_usage 的工具不创建空额度行。
-      bool hasResident=!residentQuota[tid.c_str()].isNull();
+      // 配额变化很快，离线节点的旧快照不能冒充当前值；节点恢复在线后会自动重新合并。
+      // 日/月 token 是历史账本，仍在下面独立累计，不受这个在线性过滤影响。
+      bool hasResident=nd.online && !residentQuota[tid.c_str()].isNull();
       if(tl.quota.length() || (!hasResident&&(tl.wkPct>=0 || tl.sesPct>=0 || tl.monPct>=0))){
         if(tl.quota.length() || tl.wkReset>0 || tl.sesReset>0 || tl.monReset>0) g_hasQuotaClock=true;
         int qi=findQuota(tid); if(qi<0) qi=addQuota(tid,tl.name,tl.accent);
@@ -1263,7 +1371,7 @@ bool parseNodes(const String& payload){
             mergeQuotaUsage(tl.sesPct,tl.sesReset,tl.sesTok,q.sesUsed,q.sesReset,q.sesTok);
             mergeQuotaUsage(tl.monPct,tl.monReset,tl.monTok,q.monUsed,q.monReset,q.monTok);
           }
-          mergeBlockedQuota(q,tl.quota,tl.wkReset,tl.sesReset);
+          if(nd.online)mergeBlockedQuota(q,tl.quota,tl.wkReset,tl.sesReset);
         }
       }
       // 先按 tool_id 占个位，好让下面的 usage 有个像样的显示名（报不出 token 的会停在 known=false）
@@ -1280,12 +1388,14 @@ bool parseNodes(const String& payload){
     }
     // 新版桌面把配额作为常驻顶层映射上报；工具没在运行时也必须读到（特别是 Cursor 月配额）。
     // 老节点没有这个字段时，上面的 tools[].quota_usage 仍作为兼容回退，且不会重复累计 token。
-    for(JsonPair kv : residentQuota){
-      String id=kv.key().c_str(); if(!id.length())continue;
-      String name=knownToolName(id); uint16_t acc=accentFor(id);
-      for(int t=0;t<nd.toolCount;t++) if(nd.tools[t].id==id){ name=nd.tools[t].name; break; }
-      int qi=findQuota(id); if(qi<0)qi=addQuota(id,name,acc); if(qi<0)continue;
-      g_quota[qi].name=name; mergeQuotaJson(g_quota[qi],kv.value().as<JsonObject>());
+    if(nd.online){
+      for(JsonPair kv : residentQuota){
+        String id=kv.key().c_str(); if(!id.length())continue;
+        String name=knownToolName(id); uint16_t acc=accentFor(id);
+        for(int t=0;t<nd.toolCount;t++) if(nd.tools[t].id==id){ name=nd.tools[t].name; break; }
+        int qi=findQuota(id); if(qi<0)qi=addQuota(id,name,acc); if(qi<0)continue;
+        g_quota[qi].name=name; mergeQuotaJson(g_quota[qi],kv.value().as<JsonObject>());
+      }
     }
     // 这台电脑的日/月用量，按 AI 累加到全局（同一个 AI 在多台电脑上的用量要合并）
     for(JsonObject ut : n["usage"]["tools"].as<JsonArray>()){
@@ -1321,11 +1431,11 @@ void rememberFetchResult(unsigned long started,const String& payload){
   g_lastPayloadBytes=payload.length();
 }
 bool waitForTlsClock(uint8_t attempt){
+  startSntp("tls_fetch");
   if(clockReady())return true;
   unsigned long started=millis();
-  // 首次联网超时后可能由 loop() 稍后重连成功；该路径没有经过 connectWiFi() 的成功分支，
-  // 因此在真正需要 TLS 时再次启动 SNTP，避免设备永久停在 clock_not_ready。
-  configTzTime(TZ_INFO,"pool.ntp.org","ntp.aliyun.com","time.cloudflare.com");
+  // 不在每次请求重新 configTzTime：反复重启 SNTP 会清掉退避状态，备用服务器永远没有机会接管。
+  // 正常启动已由编译时间/上次可信 HTTPS 时间引导；这里仅为异常种子失败保留短等待。
   Serial.printf("[AISP][%lu][HTTP_STAGE] fetch=%u attempt=%u stage=wait_tls_clock heap=%u\n",
     started,g_fetchSequence,attempt,ESP.getFreeHeap());
   while(!clockReady() && millis()-started<TLS_CLOCK_WAIT_MS)delay(100);
@@ -1373,8 +1483,8 @@ bool fetchPayloadOnce(int& httpCode,String& payload,uint8_t attempt){
   }
   Serial.printf("[AISP][%lu][HTTP_STAGE] fetch=%u attempt=%u stage=after_begin heap=%u\n",
     millis(),g_fetchSequence,attempt,ESP.getFreeHeap());
-  const char* responseHeaders[]={"Content-Type","Content-Length","Content-Encoding","Transfer-Encoding"};
-  http.collectHeaders(responseHeaders,4);
+  const char* responseHeaders[]={"Content-Type","Content-Length","Content-Encoding","Transfer-Encoding","Date"};
+  http.collectHeaders(responseHeaders,5);
   if(strlen(RELAY_TOKEN)>0) http.addHeader("X-Token",RELAY_TOKEN);
   http.addHeader("Accept","application/json");
   http.addHeader("Accept-Encoding","identity");
@@ -1390,6 +1500,9 @@ bool fetchPayloadOnce(int& httpCode,String& payload,uint8_t attempt){
   g_lastHttpContentType=http.header("Content-Type");
   g_lastHttpContentEncoding=http.header("Content-Encoding");
   g_lastHttpTransferEncoding=http.header("Transfer-Encoding");
+  // 只有完成 CA/域名验证的 HTTPS 响应才可成为可信时间源；HTTP 响应绝不校时。
+  String verifiedDate=http.header("Date");
+  if(https && responseStatus>0 && verifiedDate.length())applyVerifiedHttpDate(verifiedDate);
   if(responseStatus>0){
     if(g_lastHttpExpectedBytes>(int)FETCH_MAX_PAYLOAD_BYTES){
       httpCode=FETCH_ERR_TOO_LARGE;
@@ -1474,8 +1587,9 @@ void noteFetchFailure(int code){
   FailureKind kind=classifyFailure(code);
   if(kind==g_lastFailureKind){ if(g_failureKindStreak<255)g_failureKindStreak++; }
   else { g_lastFailureKind=kind; g_failureKindStreak=1; }
-  if(kind==FAIL_TRANSPORT){ if(g_transportFailures<255)g_transportFailures++; }
-  else g_transportFailures=0; // 只允许真正连续的 HTTPClient 传输错误触发无线栈重置
+  bool recoverableNetworkFailure=kind==FAIL_TRANSPORT || code==FETCH_ERR_TLS_CLOCK;
+  if(recoverableNetworkFailure){ if(g_transportFailures<255)g_transportFailures++; }
+  else g_transportFailures=0; // 传输错误和 NTP 时钟错误连续出现时触发无线栈恢复
   if(g_transportFailures>=TRANSPORT_FAIL_RESET) g_transportRecoveryPending=true;
 
   String detail="";
@@ -1673,6 +1787,7 @@ void readButtons(){
 void setup(){
   Serial.begin(115200); delay(400);
   Serial.printf("\n[AISP][%lu][BOOT] version=%s reset_reason=%d heap=%u min_heap=%u sdk=%s\n",millis(),AISTATUS_VERSION,(int)esp_reset_reason(),ESP.getFreeHeap(),ESP.getMinFreeHeap(),ESP.getSdkVersion());
+  loadClockSeed();
   pinMode(KEY1,INPUT_PULLUP); pinMode(KEY2,INPUT_PULLUP); pinMode(KEY3,INPUT_PULLUP); pinMode(KEY4,INPUT_PULLUP);
   initButton(k1Button); initButton(k2Button); initButton(k3Button); initButton(k4Button);
   lcd.init(); lcd.setRotation(0);  // LCD_INVERT 已由 panel config 在初始化时应用，不再运行时覆盖

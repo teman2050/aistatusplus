@@ -30,6 +30,10 @@ try {
                 'reset_credits_total_earned' => 1,
                 'reset_credits_expire_at' => 1785911460, // 2026-08-05 14:31 +08:00
                 'extras_updated_at' => 1785206300,
+                'additional_limits' => [
+                    ['id' => 'normal_secondary', 'label' => 'Normal 7d', 'used' => 12.5, 'reset' => 1785681234, 'cookie' => 'must-not-be-saved'],
+                    ['id' => 'invalid', 'label' => 'Invalid', 'used' => 101, 'reset' => 0],
+                ],
                 'cookie' => 'must-not-be-saved',
             ],
             'claude_code' => [
@@ -63,6 +67,9 @@ try {
     );
     quota_expect($codex['blocked_quota'] === 'weekly|2026-08-02 03:28', 'blocked reset hint was lost');
     quota_expect(!isset($codex['cookie']), 'unknown sensitive field was persisted');
+    quota_expect(count($codex['additional_limits']) === 1, 'invalid independent limit was accepted');
+    quota_expect($codex['additional_limits'][0]['used'] === 12.5, 'independent percent precision lost');
+    quota_expect(!isset($codex['additional_limits'][0]['cookie']), 'independent limit leaked unknown fields');
     quota_expect(
         $codexEvents[0]['reset_credits_change'] === [
             'kind' => 'observed',
@@ -145,7 +152,7 @@ try {
         'reset-card decrease was inferred incorrectly'
     );
 
-    // A newly available card keeps both the provider expiry and the inferred seven-day start.
+    // A newly available card keeps the provider expiry without inventing its grant time.
     $body['quota_usage']['codex']['reset_credits'] = 1;
     $body['quota_usage']['codex']['reset_credits_total_earned'] = 4;
     quota_expect(quota_facts_fold($dir, 'win', $body, $observedAt + 20), 'new grant fold failed');
@@ -153,16 +160,16 @@ try {
     $codexEvents = $ledger[$day]['win']['codex'];
     $latest = $codexEvents[count($codexEvents) - 1]['facts'];
     quota_expect(
-        $latest['reset_credits_inferred_at'] === 1785306660,
-        '2026-08-05 14:31 expiry did not infer 2026-07-29 14:31 reset time'
+        !isset($latest['reset_credits_inferred_at']),
+        'expiry must not invent a grant/reset timestamp'
     );
 
-    // The table source deduplicates repeated facts and reports the exact requested inferred time.
+    // The table source deduplicates repeated facts and keeps the grant time unknown.
     quota_expect(quota_facts_fold($dir, 'win-2', $body, $observedAt + 25), 'second node fold failed');
     $history = quota_reset_history($dir);
     quota_expect(count($history) === 1, 'same reset expiry was duplicated across computers');
     quota_expect($history[0]['tool_id'] === 'codex', 'reset history lost the tool');
-    quota_expect($history[0]['reset_at'] === 1785306660, 'reset history has the wrong reset time');
+    quota_expect($history[0]['reset_at'] === 0 && $history[0]['validity_days'] === null, 'unknown grant time must stay unknown');
     quota_expect($history[0]['expires_at'] === 1785911460, 'reset history has the wrong expiry');
     quota_expect($history[0]['available'] === 2, 'reset history lost the highest available count');
     quota_expect($history[0]['total_earned'] === 4, 'reset history lost the cumulative count');
@@ -205,7 +212,8 @@ try {
     ));
     quota_expect(count($h5Events) === 1, 'confirmed 5h reset was not deduplicated');
     quota_expect($h5Events[0]['confirmed'] === true, 'expiry change was not confirmed');
-    quota_expect($h5Events[0]['reset_at'] === $windowResetAt, '5h reset time is inaccurate');
+    quota_expect($h5Events[0]['reset_at'] === 0, 'expiry change invented an exact reset time');
+    quota_expect($h5Events[0]['basis'] === 'expiry_changed', 'window change basis is inaccurate');
     quota_expect((float)$h5Events[0]['used_before'] === 40.0, 'pre-reset 40% was lost');
     quota_expect((float)$h5Events[0]['used_after'] === 0.0, 'post-reset 0% was lost');
     quota_expect((float)$h5Events[0]['recovered_pct'] === 40.0, 'released percentage is wrong');

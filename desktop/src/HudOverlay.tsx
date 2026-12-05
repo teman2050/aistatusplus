@@ -24,6 +24,7 @@ import {
   isEquivalentUsageTool,
   residentToolIds,
   residentUsageToolIds,
+  toolName,
 } from "./core/tools";
 import type { NodeSnapshot, TaskInfo, VisibleStatus } from "./core/types";
 import { useNodes } from "./core/useNodes";
@@ -313,13 +314,13 @@ function TaskStatusIcon({ status }: { status: VisibleStatus }) {
 const EXPECTED_WINDOW: Record<string, QuotaWindowKey> = {
   claude_code: "h5",
   codex: "weekly",
-  cursor: "month",
+  cursor: "weekly",
 };
 
 const TOOL_BADGES: Record<string, string> = {
   claude_code: "CC",
   codex: "GPT",
-  cursor: "CUR",
+  cursor: "GRK",
 };
 
 function quotaRows(entry: QuotaEntry): HudQuotaRow[] {
@@ -434,7 +435,7 @@ function TasksDetail({ nodes, localId }: { nodes: NodeSnapshot[]; localId: strin
               <div className="hud-tool-group" key={`${node.id}:${tool.tool_id}`}>
                 <div className="hud-tool-head">
                   <span style={{ background: toolAccent(tool.tool_id) }} />
-                  <b>{tool.tool_name}</b>
+                  <b>{toolName(tool.tool_id, tool.tool_name)}</b>
                 </div>
                 {tasks.length === 0 ? (
                   <div className="hud-task-row empty">空闲</div>

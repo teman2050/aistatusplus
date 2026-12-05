@@ -14,6 +14,8 @@ export type VisibleStatus =
  *   Cursor      — monthly (billed monthly, so the limit is the billing cycle)
  */
 export interface QuotaUsage {
+  additional_limits?: Array<{ id: string; label: string; used: number; reset: number }>;
+  limits_updated_at?: number;
   h5_used: number; // 5h window used %; Codex compatibility slot = normal quota
   h5_reset: number; // epoch seconds
   week_used: number; // weekly window used %; Codex compatibility slot = Spark quota
@@ -32,6 +34,7 @@ export interface QuotaUsage {
   /** Legacy name emitted by AIStatus+ <= 1.1.11. */
   current_balance?: string;
   reset_credits?: number;
+  reset_credit_cards?: Array<{ granted_at: number; expires_at: number }>;
   reset_credits_total_earned?: number;
   reset_credits_expire_at?: number;
   extras_updated_at?: number;

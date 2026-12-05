@@ -35,6 +35,14 @@ const WATCHED: &[Watched] = &[
         tool_id: "cursor",
         process_name: "Cursor",
     },
+    Watched {
+        tool_id: "cursor",
+        process_name: "Grok Build",
+    },
+    Watched {
+        tool_id: "cursor",
+        process_name: "grok",
+    },
 ];
 
 #[cfg(windows)]
@@ -55,6 +63,11 @@ const WATCHED: &[Watched] = &[
     Watched {
         tool_id: "cursor",
         process_name: "Cursor",
+        path_contains: None,
+    },
+    Watched {
+        tool_id: "cursor",
+        process_name: "grok",
         path_contains: None,
     },
 ];

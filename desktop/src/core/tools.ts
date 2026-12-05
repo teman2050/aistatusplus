@@ -13,7 +13,7 @@ export interface KnownTool {
 export const KNOWN_TOOLS: KnownTool[] = [
   { id: "claude_code", name: "Claude Code" },
   { id: "codex", name: "ChatGPT" },
-  { id: "cursor", name: "Cursor" },
+  { id: "cursor", name: "Grok Build" },
 ];
 
 /** Usage-only Claude Desktop surfaces. They share a plan quota and never belong in quota/tasks. */
@@ -33,7 +33,7 @@ const NAMES: Record<string, string> = Object.fromEntries(
 );
 const ORDER = new Map(ORDERED_TOOLS.map((tool, index) => [tool.id, index]));
 
-/** Claude Code -> Claude Design -> Claude Chat -> ChatGPT -> Cursor -> unknown tools. */
+/** Claude Code -> Claude Design -> Claude Chat -> ChatGPT -> Grok Build -> unknown tools. */
 export function compareToolIds(a: string, b: string): number {
   const aOrder = ORDER.get(a) ?? ORDERED_TOOLS.length;
   const bOrder = ORDER.get(b) ?? ORDERED_TOOLS.length;

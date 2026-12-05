@@ -43,7 +43,6 @@ const QUOTA_WINDOW_ORDER: QuotaWindowKey[] = ["h5", "weekly", "month"];
 const EXPECTED_QUOTA_WINDOWS: Record<string, QuotaWindowKey[]> = {
   claude_code: ["h5"],
   codex: ["h5", "weekly"],
-  cursor: ["month"],
 };
 
 function quotaWindowLabel(toolId: string, key: QuotaWindowKey): string {
@@ -154,26 +153,42 @@ function QuotaRows({ entry }: { entry: QuotaEntry }) {
 }
 
 function QuotaExtras({ entry }: { entry: QuotaEntry }) {
+  const cardDate = (epoch: number) => epoch > 0
+    ? new Date(epoch * 1000).toLocaleString(undefined, { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false })
+    : t("q_cards_unknown");
   const expiry =
     entry.resetCreditsExpireAt && entry.resetCreditsExpireAt > 0
       ? formatWindowCountdown(entry.resetCreditsExpireAt)
       : "";
   return (
     <>
+      {entry.additionalLimits?.map((limit) => (
+        <div className="full-quota-limit" key={limit.id}>
+          <span>{limit.label}</span>
+          <b className={gaugeState(quotaRemaining(limit.used))}>{quotaRemaining(limit.used)}%</b>
+          <span>{formatWindowCountdown(limit.reset) || t("no_data")}</span>
+        </div>
+      ))}
       {entry.promotionalCredit !== undefined && (
         <div className="full-quota-extra">
-          <span className="full-quota-extra-label">{t("q_promotional_credit")}</span>
+          <span className="full-quota-extra-label">{t(entry.toolId === "cursor" ? "q_prepaid_credit" : "q_promotional_credit")}</span>
           <span className="full-quota-extra-value">{entry.promotionalCredit}</span>
         </div>
       )}
-      {entry.resetCredits !== undefined && (
-        <div className="full-quota-extra">
-          <span className="full-quota-extra-label">{t("q_reset_credits")}</span>
-          <span className="full-quota-extra-value">{entry.resetCredits}</span>
-          <span className="full-quota-extra-expiry">
-            {t("q_valid_until")} {expiry || t("no_data")}
-          </span>
-        </div>
+      {(entry.toolId === "codex" || entry.resetCredits !== undefined || entry.resetCreditsTotalEarned !== undefined) && (
+        <details className="full-reset-cards" onMouseDown={(event) => event.stopPropagation()} onDoubleClick={(event) => event.stopPropagation()}>
+          <summary>{t("q_reset_credits")}<span>{t("q_cards_available")} <b>{entry.resetCredits ?? t("q_cards_unknown")}</b></span></summary>
+          <div className="full-reset-card-info">
+            {entry.resetCredits === undefined && <span className="full-reset-card-note">{t("q_cards_waiting")}</span>}
+            {entry.resetCreditsTotalEarned !== undefined && <><span>{t("q_cards_earned")}</span><b>{entry.resetCreditsTotalEarned}</b></>}
+            {entry.resetCreditCards?.length ? entry.resetCreditCards.map((card, index) => (
+              <div className="full-reset-card-item" key={`${card.granted_at}:${card.expires_at}:${index}`}>
+                <span>#{index + 1} {t("q_cards_granted")} {cardDate(card.granted_at)}</span>
+                <span>{t("q_cards_expires")} {cardDate(card.expires_at)}</span>
+              </div>
+            )) : entry.resetCredits !== undefined && <><span>{t("q_cards_expiry")}</span><span>{expiry || t("q_cards_unknown")}</span></>}
+          </div>
+        </details>
       )}
     </>
   );

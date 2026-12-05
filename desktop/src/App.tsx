@@ -11,7 +11,7 @@ import { nextViewMode, useConfig } from "./core/config";
 import type { ViewMode } from "./core/config";
 import { t } from "./core/i18n";
 import { formatQuotaShort, quotaWarnings, toolAccent, toolBadge } from "./core/status";
-import { compareToolIds } from "./core/tools";
+import { compareToolIds, toolName } from "./core/tools";
 import { useAgentState } from "./core/useAgentState";
 import { useNodes } from "./core/useNodes";
 
@@ -400,7 +400,7 @@ export default function App() {
             if (tool.quota) {
               return (
                 <div key={tool.tool_id} className="compact-row" style={style}>
-                  <span className="tool-name">{tool.tool_name}</span>
+                  <span className="tool-name">{toolName(tool.tool_id, tool.tool_name)}</span>
                   <QuotaIcon />
                   <span className="quota-count">{formatQuotaShort(tool.quota)}</span>
                 </div>
@@ -412,7 +412,7 @@ export default function App() {
               : false;
             return (
               <div key={tool.tool_id} className="compact-row" style={style}>
-                <span className="tool-name">{tool.tool_name}</span>
+                <span className="tool-name">{toolName(tool.tool_id, tool.tool_name)}</span>
                 {hasQuotaWarning && badge.cls === "online" ? (
                   <QuotaWarningIcon />
                 ) : (

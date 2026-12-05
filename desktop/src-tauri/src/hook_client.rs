@@ -238,31 +238,39 @@ fn build_claude_usage(data: &Value) -> Option<Value> {
     (!out.is_empty()).then_some(Value::Object(out))
 }
 
-/// Convert a Cursor hook payload into a unified AgentEvent; None means "not reported".
-/// Mirrors adapters/cursor/asb_cursor_hook.py.
+/// Read both Agents Window and Grok Build Terminal UI events into the existing tool record.
 fn build_cursor_event(data: &Value) -> Option<Value> {
     // Cursor event -> running heartbeat; value is a fallback label when tool_name is absent.
     // Gating events are listed too: we don't register them, but a legacy or manual install may.
-    const RUNNING_EVENTS: [(&str, &str); 6] = [
+    const RUNNING_EVENTS: &[(&str, &str)] = &[
         ("afterFileEdit", "Edit"),
         ("beforeShellExecution", "Shell"),
         ("afterShellExecution", "Shell"),
         ("beforeReadFile", "Read"),
         ("beforeMCPExecution", "MCP"),
         ("preToolUse", "Tool"),
+        ("postToolUse", "Tool"),
+        ("PreToolUse", "Tool"),
+        ("PostToolUse", "Tool"),
+        ("pre_tool_use", "Tool"),
+        ("post_tool_use", "Tool"),
     ];
 
-    let hook = data["hook_event_name"].as_str().unwrap_or("");
+    let hook = data["hook_event_name"]
+        .as_str()
+        .or(data["hookEventName"].as_str())?;
     let session = data["conversation_id"]
         .as_str()
         .or(data["session_id"].as_str())
+        .or(data["sessionId"].as_str())
         .unwrap_or("unknown");
     let root = data["workspace_roots"][0]
         .as_str()
+        .or(data["workspaceRoot"].as_str())
         .or(data["cwd"].as_str())
         .unwrap_or("");
     let workspace = if root.is_empty() {
-        "Cursor".to_string()
+        crate::store::display_name("cursor")
     } else {
         workspace_from_cwd(root)
     };
@@ -285,9 +293,11 @@ fn build_cursor_event(data: &Value) -> Option<Value> {
 
     match hook {
         // text is localized on the frontend by status; no hardcoded placeholder
-        "beforeSubmitPrompt" => merged(&base, json!({"event_type": "task_started", "message": ""})),
+        "beforeSubmitPrompt" | "UserPromptSubmit" | "user_prompt_submit" => {
+            merged(&base, json!({"event_type": "task_started", "message": ""}))
+        }
         // turn-level status: completed = done; interrupted/errored (non-completed) -> error.
-        "stop" => {
+        "stop" | "Stop" => {
             let status = data["status"].as_str();
             if status.is_some_and(|s| s != "completed") {
                 merged(&base, json!({"event_type": "task_error", "message": ""}))
@@ -298,12 +308,19 @@ fn build_cursor_event(data: &Value) -> Option<Value> {
         // Some Cursor-compatible clients and queued turns do not reliably emit stop.
         // afterAgentResponse still marks the end of the visible answer, so it is an
         // observational completion fallback rather than leaving the row for the 60m TTL.
-        "afterAgentResponse" | "sessionEnd" => {
+        "afterAgentResponse" | "sessionEnd" | "SessionEnd" | "session_end" => {
             merged(&base, json!({"event_type": "task_done", "message": ""}))
+        }
+        "StopFailure" | "stop_failure" | "StopCancelled" | "stop_cancelled" => {
+            merged(&base, json!({"event_type": "task_error", "message": ""}))
         }
         _ => {
             let fallback = RUNNING_EVENTS.iter().find(|(h, _)| *h == hook)?.1;
-            let tool = data["tool_name"].as_str().filter(|s| !s.is_empty()).unwrap_or(fallback);
+            let tool = data["tool_name"]
+                .as_str()
+                .or(data["toolName"].as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(fallback);
             merged(&base, json!({"event_type": "task_update", "status": "running", "message": tool}))
         }
     }
@@ -703,6 +720,39 @@ mod tests {
     }
 
     #[test]
+    fn grok_build_terminal_events_keep_the_cursor_history_key() {
+        let cases = [
+            ("UserPromptSubmit", "user_prompt_submit", "task_started"),
+            ("PreToolUse", "pre_tool_use", "task_update"),
+            ("PostToolUse", "post_tool_use", "task_update"),
+            ("Stop", "stop", "task_done"),
+            ("StopFailure", "stop_failure", "task_error"),
+            ("StopCancelled", "stop_cancelled", "task_error"),
+            ("SessionEnd", "session_end", "task_done"),
+        ];
+        for (hook, native_hook, expected) in cases {
+            let mut payload = json!({
+                "hook_event_name": hook,
+                "hookEventName": native_hook,
+                "sessionId": "grok-session",
+                "cwd": "/tmp",
+                "workspaceRoot": "/work/grok-project",
+                "toolName": "Read"
+            });
+            let event = build_cursor_event(&payload).expect(hook);
+            assert_eq!(event["tool_id"], "cursor");
+            assert_eq!(event["task_id"], "grok-session");
+            assert_eq!(event["workspace"], "grok-project");
+            assert_eq!(event["event_type"], expected);
+            if expected == "task_update" {
+                assert_eq!(event["message"], "Read");
+            }
+            payload.as_object_mut().unwrap().remove("hook_event_name");
+            assert_eq!(build_cursor_event(&payload).unwrap(), event);
+        }
+    }
+
+    #[test]
     fn cursor_submit_starts_a_task() {
         let ev = build_cursor_event(&cursor_payload("beforeSubmitPrompt")).unwrap();
         assert_eq!(ev["event_type"], "task_started");
@@ -749,7 +799,7 @@ mod tests {
         assert!(build_cursor_event(&cursor_payload("somethingElse")).is_none());
         let data = json!({"hook_event_name": "sessionEnd"});
         let ev = build_cursor_event(&data).unwrap();
-        assert_eq!(ev["workspace"], "Cursor");
+        assert_eq!(ev["workspace"], "Grok Build");
         assert_eq!(ev["session_id"], "unknown");
     }
 

@@ -1,6 +1,7 @@
 import type { CSSProperties } from "react";
 import { t } from "../core/i18n";
 import { formatQuotaRow, quotaWarnings, toolAccent } from "../core/status";
+import { toolName } from "../core/tools";
 import type { NetworkStatus, TaskInfo, ToolInfo } from "../core/types";
 import { QuotaIcon } from "./QuotaIcon";
 import { QuotaWarningIcon } from "./QuotaWarningIcon";
@@ -25,6 +26,7 @@ export function ToolSection({
   showQuotaWarnings?: boolean;
 }) {
   const style = { "--accent": toolAccent(tool.tool_id) } as CSSProperties;
+  const name = toolName(tool.tool_id, tool.tool_name);
   // Approaching-limit warnings (ChatGPT normal / Spark), shown before the account is blocked.
   const warnings =
     showQuotaWarnings && tool.quota_usage
@@ -38,7 +40,7 @@ export function ToolSection({
     return (
       <section className="tool-section" style={style}>
         <div className="tool-header">
-          <span className="tool-name">{tool.tool_name}</span>
+          <span className="tool-name">{name}</span>
           <span className="tool-quota-blocked">
             <QuotaIcon />
             <span>{formatQuotaRow(tool.quota)}</span>
@@ -56,7 +58,7 @@ export function ToolSection({
   return (
     <section className="tool-section" style={style}>
       <div className="tool-header">
-        <span className="tool-name">{tool.tool_name}</span>
+        <span className="tool-name">{name}</span>
         {warnings.length > 0 && (
           <span className="tool-quota-warnings" title={warnings.map((w) => w.text).join(" / ")}>
             {warnings.map((w, i) => (

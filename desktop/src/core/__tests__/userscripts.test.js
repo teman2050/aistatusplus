@@ -71,6 +71,18 @@ async function runUserscript(path, fetchImpl, gmImpl, extraContext = {}) {
 }
 
 describe("Claude quota userscript", () => {
+  it("keeps a chat organization's independent-only quota instead of another organization's totals", async () => {
+    const result = await runUserscript(CLAUDE_SCRIPT, async (url) => {
+      if (url === "/api/organizations") return response(200, [{ uuid: "chat", capabilities: ["chat"] }, { uuid: "other", capabilities: [] }]);
+      if (url.includes("/chat/usage")) return response(200, { seven_day_sonnet: { utilization: 12.5, resets_at: "2026-07-20T00:00:00.123Z" } });
+      if (url.includes("/other/usage")) return response(200, { five_hour: { utilization: 99 }, seven_day: { utilization: 99 } });
+      return response(404, {});
+    });
+    expect(result.posts[0].session).toBeUndefined();
+    expect(result.posts[0].weekly).toBeUndefined();
+    expect(result.posts[0].additionalLimits[0].used).toBe(12.5);
+    expect(result.posts[0].additionalLimits[0].reset).toBe(1784505600);
+  });
   it("checks multiple organizations and uploads both 5h and weekly windows", async () => {
     const result = await runUserscript(CLAUDE_SCRIPT, async (url) => {
       if (url === "/api/organizations") {
@@ -101,6 +113,7 @@ describe("Claude quota userscript", () => {
     expect(result.posts[0]).toEqual({
       session: { percent: 81, resetsAt: "2026-07-16T20:10:00Z" },
       weekly: { percent: 42, resetsAt: "2026-07-23T07:15:00Z" },
+      additionalLimits: [{ id: "seven_day_opus", label: "7d opus", used: 99, reset: 1784505600 }],
     });
   });
 
@@ -161,7 +174,7 @@ describe("Claude quota userscript", () => {
     ]);
   });
 
-  it("uses a model-specific seven-day window when Claude omits the account-wide weekly field", async () => {
+  it("does not substitute model-specific limits for the account-wide weekly field", async () => {
     const result = await runUserscript(CLAUDE_SCRIPT, async (url) => {
       if (url === "/api/organizations") {
         return response(200, [{ uuid: "current", capabilities: ["chat"] }]);
@@ -185,7 +198,10 @@ describe("Claude quota userscript", () => {
     expect(result.posts).toEqual([
       {
         session: { percent: 46, resetsAt: "2026-07-24T05:00:00Z" },
-        weekly: { percent: 63, resetsAt: "2026-07-30T03:20:00Z" },
+        additionalLimits: [
+          { id: "seven_day_opus", label: "7d opus", used: 20, reset: 1785295200 },
+          { id: "seven_day_sonnet", label: "7d sonnet", used: 63, reset: 1785381600 },
+        ],
       },
     ]);
   });
@@ -231,7 +247,27 @@ describe("Claude quota userscript", () => {
 });
 
 describe("ChatGPT account usage userscript", () => {
-  it("maps primary to normal and secondary to Codex Spark without inferring from window length", async () => {
+  it("keeps the visible current balance with the ChatGPT account snapshot", async () => {
+    const result = await runUserscript(
+      CHATGPT_SCRIPT,
+      async (url) => url.includes("reset-credits")
+        ? response(500, {})
+        : response(200, { rate_limit: { primary_window: { used_percent: 12 } } }),
+      undefined,
+      {
+        document: {
+          body: { innerText: "Usage credits\\n$0.00 spent\\n$16.00\\nMonthly spend limit\\n$102.30\\nCurrent balance · Auto-reload" },
+          hidden: false,
+          addEventListener: () => {},
+        },
+      },
+    );
+    expect(result.posts).toEqual([
+      { session: { percent: 12, resetsAt: null }, promotionalCredit: "$102.30" },
+    ]);
+  });
+
+  it("does not mislabel the normal pool secondary window as Spark", async () => {
     const result = await runUserscript(CHATGPT_SCRIPT, async (url, options) => {
       expect(options.credentials).toBe("include");
       if (url === "/backend-api/wham/rate-limit-reset-credits") {
@@ -269,13 +305,10 @@ describe("ChatGPT account usage userscript", () => {
           percent: 64,
           resetsAt: "2026-07-25T17:20:00.000Z",
         },
-        weekly: {
-          percent: 27.5,
-          resetsAt: "2026-08-01T16:00:00.000Z",
-        },
         resetCredits: 1,
         resetCreditsExpireAt: "2026-08-09T16:00:00.000Z",
         resetCreditsTotalEarned: 1,
+        additionalLimits: [{ id: "normal_secondary", label: "Normal 7d", used: 27.5, reset: 1785600000 }],
       },
     ]);
   });
@@ -410,7 +443,7 @@ describe("ChatGPT account usage userscript", () => {
         }),
     );
     expect(wrapped.posts[0].session.percent).toBe(20);
-    expect(wrapped.posts[0].weekly.percent).toBe(31);
+    expect(wrapped.posts[0].weekly).toBeUndefined();
 
     const shortOnly = await runUserscript(CHATGPT_SCRIPT, async (url) =>
       url.includes("rate-limit-reset-credits")
@@ -436,7 +469,102 @@ describe("ChatGPT account usage userscript", () => {
   });
 });
 
+describe("provider capture accuracy", () => {
+  it("uses separate Codex and Spark buckets from the observed account response", async () => {
+    const result = await runUserscript(CHATGPT_SCRIPT, async (url) => url.includes("reset-credits")
+      ? response(500, {}) : response(200, {
+        rateLimits: { primary: { usedPercent: 99, resetsAt: 1788790631 } },
+        rateLimitsByLimitId: {
+          codex: { primary: { usedPercent: 78, windowDurationMins: 10080, resetsAt: 1788790631 } },
+          codex_bengalfox: {
+            primary: { usedPercent: 0, windowDurationMins: 300, resetsAt: 1788739115 },
+            secondary: { usedPercent: 0, windowDurationMins: 10080, resetsAt: 1789325915 },
+          },
+        },
+      }));
+    expect(result.posts[0].session.percent).toBe(78);
+    expect(result.posts[0].weekly).toEqual({ percent: 0, resetsAt: new Date(1788739115000).toISOString() });
+    expect(result.posts[0].additionalLimits).toEqual([{ id: "spark_secondary", label: "Spark 7d", used: 0, reset: 1789325915 }]);
+  });
+
+  it("recognizes additional_rate_limits by explicit Spark identity and accepts ms resets", async () => {
+    const result = await runUserscript(CHATGPT_SCRIPT, async (url) => url.includes("reset-credits")
+      ? response(500, {}) : response(200, {
+        rate_limit: { primary_window: { used_percent: 12, reset_at: 1788790631000 } },
+        additional_rate_limits: [
+          { limit_name: "GPT-5.3-Codex-Spark", rate_limit: { primary_window: { used_percent: 34, reset_at: 1788739115 } } },
+          { limit_name: "Code review", rate_limit: { primary_window: { used_percent: 99 } } },
+        ],
+      }));
+    expect(result.posts[0].session.resetsAt).toBe(new Date(1788790631000).toISOString());
+    expect(result.posts[0].weekly.percent).toBe(34);
+  });
+
+  it("prefers nested named buckets over an outer legacy snapshot", async () => {
+    const result = await runUserscript(CHATGPT_SCRIPT, async (url) => url.includes("reset-credits")
+      ? response(500, {}) : response(200, {
+        rate_limit: { primary_window: { used_percent: 99 } },
+        data: { rateLimitsByLimitId: { codex: { primary: { usedPercent: 12 } } } },
+      }));
+    expect(result.posts[0].session.percent).toBe(12);
+  });
+
+  it.each([null, "", " ", false, [], {}])("rejects absent/coerced percentages and credit counts: %j", async (value) => {
+    const chat = await runUserscript(CHATGPT_SCRIPT, async (url) => response(200,
+      url.includes("reset-credits") ? { available_count: value } : { rate_limit: { primary_window: { utilization: value } } }));
+    expect(chat.posts).toEqual([]);
+    const claude = await runUserscript(CLAUDE_SCRIPT, async (url) => response(200,
+      url === "/api/organizations" ? [{ uuid: "test", capabilities: ["chat"] }] : { five_hour: { utilization: value } }));
+    expect(claude.posts).toEqual([]);
+    const cursor = await runUserscript(CURSOR_SCRIPT, async (url) => url.includes("filtered-usage-events")
+      ? response(500, {}) : response(200, { used: value, limit: 100 }));
+    expect(cursor.posts).toEqual([]);
+  });
+
+  it("preserves Claude fractional usage and ignores an invalid reset", async () => {
+    const result = await runUserscript(CLAUDE_SCRIPT, async (url) => response(200,
+      url === "/api/organizations" ? [{ uuid: "test", capabilities: ["chat"] }]
+        : { five_hour: { utilization: 99.6, resets_at: 1e30 } }));
+    expect(result.posts[0].session).toEqual({ percent: 99.6, resetsAt: null });
+  });
+
+  it.each([{}, { usageEventsDisplay: null }, { totalUsageEventsCount: 2, usageEventsDisplay: [] }])(
+    "rejects missing or prematurely empty Cursor event pages: %j", async (body) => {
+      const result = await runUserscript(CURSOR_SCRIPT, async (url) => url.includes("filtered-usage-events")
+        ? response(200, body) : response(500, {}));
+      expect(result.posts).toEqual([]);
+    });
+
+  it.each([-1, "invalid", false, 1.5])("rejects invalid Cursor token counts: %j", async (inputTokens) => {
+    const result = await runUserscript(CURSOR_SCRIPT, async (url) => url.includes("filtered-usage-events")
+      ? response(200, { totalUsageEventsCount: 1, usageEventsDisplay: [
+        { isTokenBasedCall: true, timestamp: 1784219400000, tokenUsage: { inputTokens } },
+      ] }) : response(500, {}));
+    expect(result.posts).toEqual([]);
+  });
+
+  it("does not infer billing-cycle tokens from an end date alone", async () => {
+    const result = await runUserscript(CURSOR_SCRIPT, async (url) => url.includes("filtered-usage-events")
+      ? response(200, { usageEventsDisplay: [], totalUsageEventsCount: 0 })
+      : response(200, { used: 10, limit: 100, billingCycleEnd: "2026-08-01T00:00:00+08:00" }));
+    expect(result.posts[0]).toEqual({ events: [], quota: { percent: 10, resetsAtMs: 1785513600000 } });
+  });
+});
+
 describe("Cursor usage userscript", () => {
+  it("uploads two independent pools without inventing Total or token events", async () => {
+    const result = await runUserscript(CURSOR_SCRIPT, async (url) => url.includes("filtered-usage-events")
+      ? response(500, {})
+      : response(200, { firstParty: { used: 20, limit: 100 }, api: { usedPercent: 12.5 }, billingCycleEnd: "2026-08-01T00:00:00.123+08:00" }));
+    expect(result.posts).toHaveLength(1);
+    expect(result.posts[0].quota).toBeUndefined();
+    expect(result.posts[0].events).toBeUndefined();
+    expect(result.posts[0].additionalLimits).toEqual([
+      { id: "cursor_models", label: "Cursor Models", used: 20, reset: 1785513600 },
+      { id: "other_models", label: "Other Models", used: 12.5, reset: 1785513600 },
+    ]);
+    expect(result.logs.some(line => line.includes("NaN"))).toBe(false);
+  });
   const eventsResponse = response(200, {
     data: {
       total_usage_events_count: 1,
@@ -460,6 +588,7 @@ describe("Cursor usage userscript", () => {
       limit: 100,
       account: { planUsage: { totalPercentUsed: 43 } },
       billing_cycle_end: "2026-08-01T00:00:00+08:00",
+      billing_cycle_start: "2026-07-01T00:00:00+08:00",
     },
   });
 
@@ -646,7 +775,7 @@ describe("relay quota formatting", () => {
 });
 
 describe("relay reset history", () => {
-  it("records and labels seven-day expiry inference in a dedicated server table", () => {
+  it("keeps unreported reset-card grant dates unknown in the server table", () => {
     const board = readFileSync(
       new URL("../../../../relay/php/board.html", import.meta.url),
       "utf8",
@@ -658,12 +787,12 @@ describe("relay reset history", () => {
     expect(board).toContain('id="reset-history-panel"');
     expect(board).toContain('id="reset-history"');
     expect(board).toContain("/api/quota/reset-history?limit=200");
-    expect(board).toContain("到期时间 − ${Number(event.validity_days)||7} 天");
+    expect(board.includes("到期时间 − ${Number(event.validity_days)||7} 天")).toBe(false);
+    expect(board.includes('class="reset-time">未知')).toBe(true);
     const script = board.match(/<script>([\s\S]*)<\/script>/)?.[1];
     expect(script).toBeTruthy();
     expect(() => new Function(script)).not.toThrow();
-    expect(relay).toContain("const RESET_CREDIT_VALIDITY_SECONDS = 7 * 24 * 60 * 60;");
-    expect(relay).toContain("'reset_credits_inferred_at'");
+    expect(relay.includes("const RESET_CREDIT_VALIDITY_SECONDS")).toBe(false);
     expect(relay).toContain("'/api/quota/reset-history'");
   });
 });
@@ -745,13 +874,16 @@ describe("full quota layout", () => {
     const firstFunction = firmware.indexOf("uint16_t accentFor(");
     const failureKindDeclaration = firmware.indexOf("enum FailureKind");
     expect(app).toContain("v{appPackage.version}");
-    expect(firmwareVersion).toBe(appPackage.version);
+    expect(firmwareVersion).toMatch(/^\d+\.\d+\.\d+$/);
     expect(failureKindDeclaration).toBeGreaterThan(-1);
     expect(failureKindDeclaration).toBeLessThan(firstFunction);
     expect(firmware).toContain('lcd.print("AISTATUS+ v" AISTATUS_VERSION)');
     expect(firmware).toContain('lcd.print("TOKEN")');
-    expect(firmware).toContain('addQuota("cursor","Cursor",C_ACC_CUR);');
+    expect(firmware).toContain('addQuota("cursor","Grok Build",C_ACC_CUR);');
     expect(firmware).toContain('JsonObject residentQuota=n["quota_usage"].as<JsonObject>();');
+    expect(firmware).toContain('if(nd.online && !qu.isNull())');
+    expect(firmware).toContain('bool hasResident=nd.online && !residentQuota[tid.c_str()].isNull();');
+    expect(firmware).toContain('if(nd.online){\n      for(JsonPair kv : residentQuota)');
     expect(firmware).toContain("enum ScreenPage : uint8_t { PAGE_QUOTA, PAGE_TASKS, PAGE_TOKEN, PAGE_COUNT };");
     expect(firmware).toContain("const int QUOTA_CARD_H=80, QUOTA_CARD_GAP=8;");
     expect(firmware).toContain("const int TASK_ROW_H=26, TASK_ROWS_PER_PAGE=9, MAX_TASK_PAGES=20;");
@@ -772,7 +904,11 @@ describe("full quota layout", () => {
     expect(firmware).toContain("http.setReuse(false); http.setConnectTimeout(4000); http.setTimeout(4000);");
     expect(firmware).toContain("secure.setCACert(RELAY_ROOT_CA);");
     expect(firmware).not.toContain("secure.setInsecure();");
-    expect(firmware).toContain('configTzTime(TZ_INFO,"pool.ntp.org","ntp.aliyun.com","time.cloudflare.com");');
+    expect(firmware).toContain('configTzTime(TZ_INFO,"ntp.aliyun.com","time.cloudflare.com","pool.ntp.org");');
+    expect(firmware.match(/configTzTime\(/g)).toHaveLength(1);
+    expect(firmware).toContain('setTrustedClock(seed,g_persistedClock>=build');
+    expect(firmware).toContain('if(https && responseStatus>0 && verifiedDate.length())applyVerifiedHttpDate(verifiedDate);');
+    expect(firmware).toContain('prefs.putULong64("verified",(uint64_t)epoch)');
     expect(firmware).toContain("const size_t FETCH_MAX_PAYLOAD_BYTES=64*1024");
     expect(firmware).toContain("LimitedStringStream sink(payload,FETCH_MAX_PAYLOAD_BYTES);");
     expect(firmware).toContain("const int FETCH_ERR_EMPTY=-1006, FETCH_ERR_TRUNCATED=-1007, FETCH_ERR_NOT_JSON=-1008;");
@@ -800,7 +936,8 @@ describe("full quota layout", () => {
     expect(firmware).toContain('Serial.printf("[AISP][%lu][ERROR_END]');
     expect(firmware).toContain('Serial.printf("[AISP][%lu][HTTP]');
     expect(firmware).toContain('Serial.printf("[AISP][%lu][PARSE_OK]');
-    expect(firmware).toContain('const char* responseHeaders[]={"Content-Type","Content-Length","Content-Encoding","Transfer-Encoding"};');
+    expect(firmware).toContain('const char* responseHeaders[]={"Content-Type","Content-Length","Content-Encoding","Transfer-Encoding","Date"};');
+    expect(firmware).toContain('bool recoverableNetworkFailure=kind==FAIL_TRANSPORT || code==FETCH_ERR_TLS_CLOCK;');
     expect(firmware).toContain("int bodyResult=http.writeToStream(&sink);");
     expect(firmware).not.toContain("payload=http.getString()");
     expect(firmware).toContain('"数据异常 "+g_lastParseCode');
@@ -882,7 +1019,7 @@ describe("provider display order", () => {
 });
 
 describe("release version synchronization", () => {
-  it("keeps every desktop manifest and the 4-inch firmware on one version", () => {
+  it("keeps desktop manifests synchronized and permits independent firmware releases", () => {
     const packageJson = JSON.parse(
       readFileSync(new URL("../../../package.json", import.meta.url), "utf8"),
     );
@@ -915,6 +1052,6 @@ describe("release version synchronization", () => {
     expect(tauriConfig.version).toBe(packageJson.version);
     expect(cargoVersion).toBe(packageJson.version);
     expect(cargoLockVersion).toBe(packageJson.version);
-    expect(firmwareVersion).toBe(packageJson.version);
+    expect(firmwareVersion).toMatch(/^\d+\.\d+\.\d+$/);
   });
 });

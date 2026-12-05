@@ -402,7 +402,6 @@ function usage_quota_fold(string $dir, string $nodeId, array $body): void {
 //
 // 只接受明确的白名单字段：不保存 cookie、请求正文、任务内容或未知扩展字段。
 // 缺失字段不补零；0% + reset=0 是客户端的“没有这个窗口”，也不写成真实额度。
-const RESET_CREDIT_VALIDITY_SECONDS = 7 * 24 * 60 * 60;
 
 function quota_facts_file(string $dir, string $month): string {
     return $dir . '/quota-facts-' . $month . '.json';
@@ -439,6 +438,17 @@ function quota_fact_blocked_hint($value): ?string {
 /// because it has a positive reset epoch; the all-zero compatibility sentinel is omitted.
 function quota_fact_payload(array $quota): array {
     $facts = [];
+    foreach (array_slice(is_array($quota['additional_limits'] ?? null) ? $quota['additional_limits'] : [], 0, 32) as $limit) {
+        if (!is_array($limit)) continue;
+        $id = $limit['id'] ?? null;
+        $label = $limit['label'] ?? null;
+        $used = quota_fact_percent($limit['used'] ?? null);
+        $reset = quota_fact_int($limit['reset'] ?? null);
+        if (!is_string($id) || !preg_match('/^[a-zA-Z0-9_:-]{1,64}$/', $id)
+            || !is_string($label) || $label === '' || strlen($label) > 64
+            || preg_match('/[\x00-\x1f]/', $label) || $used === null || $reset === null) continue;
+        $facts['additional_limits'][] = ['id' => $id, 'label' => $label, 'used' => $used, 'reset' => $reset];
+    }
     foreach (['h5', 'week', 'month'] as $window) {
         $usedKey = $window . '_used';
         $resetKey = $window . '_reset';
@@ -463,14 +473,7 @@ function quota_fact_payload(array $quota): array {
                 $expiry = quota_fact_int($quota['reset_credits_expire_at']);
                 if ($expiry !== null) {
                     $facts['reset_credits_expire_at'] = $expiry;
-                    // Reset credits are valid for seven days. Keep the inferred grant/reset
-                    // moment beside the provider expiry so the historical meaning survives even
-                    // after the live card disappears. The field name remains explicit about the
-                    // inference; this is not presented as a provider-supplied timestamp.
-                    if ($cards > 0 && $expiry >= RESET_CREDIT_VALIDITY_SECONDS) {
-                        $facts['reset_credits_inferred_at'] =
-                            $expiry - RESET_CREDIT_VALIDITY_SECONDS;
-                    }
+                    // Expiry does not establish the grant time or a quota-reset event.
                 }
             }
         }
@@ -608,12 +611,11 @@ function quota_facts_fold(
 }
 
 /// Build a chronological history of quota-window resets from immutable provider snapshots.
-/// A changed expiry is confirmation that the provider opened a new window. For 5h/week windows,
-/// the reset moment is derived from the new expiry and the provider-defined duration; the previous
+/// A changed expiry confirms a changed window; its exact reset moment is not reported. The previous
 /// window's highest observed usage is retained so a reset can be shown as e.g. "40% → 0%".
 /// A large usage drop with the same expiry is retained separately as suspected, never confirmed.
 function quota_window_reset_history(string $dir): array {
-    $durations = ['h5' => 5 * 60 * 60, 'week' => 7 * 24 * 60 * 60, 'month' => 0];
+    $windows = ['h5', 'week', 'month'];
     $samples = [];
     $files = glob($dir . '/quota-facts-*.json') ?: [];
     sort($files, SORT_STRING);
@@ -632,7 +634,7 @@ function quota_window_reset_history(string $dir): array {
                         $facts = $event['facts'];
                         $observedAt = quota_fact_int($event['observed_at'] ?? null);
                         if ($observedAt === null || $observedAt <= 0) continue;
-                        foreach ($durations as $window => $duration) {
+                        foreach ($windows as $window) {
                             $used = quota_fact_percent($facts[$window . '_used'] ?? null);
                             $expiry = quota_fact_int($facts[$window . '_reset'] ?? null);
                             if ($used === null || $expiry === null || $expiry <= 0) continue;
@@ -642,7 +644,6 @@ function quota_window_reset_history(string $dir): array {
                                 'node' => $nodeName !== '' ? $nodeName : (string)$nodeId,
                                 'tool_id' => $toolId,
                                 'window' => $window,
-                                'duration' => $duration,
                                 'used' => $used,
                                 'expires_at' => $expiry,
                                 'observed_at' => $observedAt,
@@ -686,11 +687,7 @@ function quota_window_reset_history(string $dir): array {
         $largeDrop = !$expiryChanged && $sample['used'] <= $state['last_used'] - 5.0;
         if ($expiryChanged || $largeDrop) {
             $confirmed = $expiryChanged;
-            $resetAt = $confirmed
-                ? ($sample['duration'] > 0
-                    ? $sample['expires_at'] - $sample['duration']
-                    : $state['expires_at'])
-                : $sample['observed_at'];
+            $resetAt = 0; // Only observations and provider expiries are known, not the reset instant.
             $key = $confirmed
                 ? 'confirmed|' . $sample['tool_id'] . '|' . $sample['window'] . '|' . $sample['expires_at']
                 : 'suspected|' . $sample['tool_id'] . '|' . $sample['window'] . '|'
@@ -712,11 +709,7 @@ function quota_window_reset_history(string $dir): array {
                     'reset_credits_after' => $sample['reset_credits'],
                     'total_earned_before' => $state['reset_credits_total_earned'],
                     'total_earned_after' => $sample['reset_credits_total_earned'],
-                    'basis' => $confirmed
-                        ? ($sample['duration'] > 0
-                            ? 'new_expiry_minus_window'
-                            : 'previous_expiry')
-                        : 'usage_drop_same_expiry',
+                    'basis' => $confirmed ? 'expiry_changed' : 'usage_drop_same_expiry',
                     'nodes' => [],
                 ];
             } else {
@@ -771,7 +764,7 @@ function quota_window_reset_history(string $dir): array {
 
 /// Return one row per distinct reset-credit expiry. Multiple computers can report the same account,
 /// and every percentage movement can append another facts snapshot, so tool + expiry is the stable
-/// dedupe key. Older ledgers predate reset_credits_inferred_at; derive the same value from expiry.
+/// dedupe key. Old inferred grant times are ignored; expiry never proves a reset event.
 function quota_reset_history(string $dir): array {
     $files = glob($dir . '/quota-facts-*.json') ?: [];
     sort($files, SORT_STRING);
@@ -791,14 +784,11 @@ function quota_reset_history(string $dir): array {
                         $facts = $event['facts'];
                         $expiry = quota_fact_int($facts['reset_credits_expire_at'] ?? null);
                         $available = quota_fact_int($facts['reset_credits'] ?? null, 10000);
-                        if ($expiry === null || $expiry < RESET_CREDIT_VALIDITY_SECONDS
+                        if ($expiry === null || $expiry <= 0
                             || $available === null || $available <= 0) {
                             continue;
                         }
-                        $inferred = quota_fact_int($facts['reset_credits_inferred_at'] ?? null);
-                        $resetAt = $inferred !== null
-                            ? $inferred
-                            : $expiry - RESET_CREDIT_VALIDITY_SECONDS;
+                        $resetAt = 0; // Unknown: no provider grant/reset timestamp was captured.
                         $observedAt = quota_fact_int($event['observed_at'] ?? null) ?? 0;
                         $key = $toolId . '|' . $expiry;
                         if (!isset($rows[$key])) {
@@ -810,8 +800,8 @@ function quota_reset_history(string $dir): array {
                                 'available' => $available,
                                 'total_earned' => null,
                                 'nodes' => [],
-                                'inferred' => true,
-                                'validity_days' => 7,
+                                'inferred' => false,
+                                'validity_days' => null,
                             ];
                         } else {
                             if ($observedAt > 0
@@ -845,7 +835,7 @@ function quota_reset_history(string $dir): array {
         $out[] = $row;
     }
     usort($out, fn($a, $b) =>
-        ($b['reset_at'] <=> $a['reset_at'])
+        ($b['first_observed_at'] <=> $a['first_observed_at'])
         ?: strcmp((string)$a['tool_id'], (string)$b['tool_id'])
     );
     return $out;
@@ -933,7 +923,7 @@ if ($method === 'POST' && $path === '/api/node/report') {
 
 // ---- 重置时间历史（校验 access）----
 // GET /api/quota/reset-history?limit=100
-// reset_at is explicitly inferred from the provider expiry minus its seven-day validity.
+// Credit grant/reset time is unknown unless explicitly reported; never derive it from expiry.
 if ($method === 'GET' && $path === '/api/quota/reset-history') {
     if (!access_ok($cfg, $token)) out(401, ['ok' => false, 'error' => 'unauthorized']);
     $limit = (int)($_GET['limit'] ?? 100);
@@ -1186,7 +1176,6 @@ if ($method === 'GET' && $path === '/api/usage/weekly') {
             $p = (int)($qpct[$dates[$i]][$id] ?? 0);
             if ($p > 0) { $wkPct = $p; break; }
         }
-        $ceiling = ($wkPct >= 10) ? (int)round($used7d / ($wkPct / 100.0)) : null;
         // 折线：每天的滚动 7 日已用
         $series = [];
         foreach ($chartDays as $d) $series[] = $roll7($d, $id);
@@ -1195,9 +1184,9 @@ if ($method === 'GET' && $path === '/api/usage/weekly') {
             'id' => $id,
             'name' => (string)($names['tools'][$id] ?? $id),
             'used7d' => $used7d,
-            'wkPct' => $wkPct,
-            'ceiling' => $ceiling,       // 反推的 ≈周额度，null=无法反推
-            'resetAt' => $qreset[$id] ?? 0,
+            'wkPct' => null, // Legacy slots do not identify a comparable seven-day account window.
+            'ceiling' => null, // Observed tokens cannot establish a plan's total quota.
+            'resetAt' => 0,
             'series' => $series,         // 滚动7日已用，随 chartDays
         ];
     }

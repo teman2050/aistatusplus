@@ -6,7 +6,7 @@ export function mockSnapshot(): Snapshot {
     tools: [
       { tool_id: "claude_code", tool_name: "Claude Code", status: "connected", updated_at: "" },
       { tool_id: "codex", tool_name: "ChatGPT", status: "connected", updated_at: "" },
-      { tool_id: "cursor", tool_name: "Cursor", status: "connected", updated_at: "" },
+      { tool_id: "cursor", tool_name: "Grok Build", status: "connected", updated_at: "" },
     ],
     tasks: [
       { task_id: "m1", tool_id: "claude_code", workspace: "SizeKit", title: "SizeKit", summary: "Generate sitemap and verify links", visible_status: "running", elapsed_seconds: 102, updated_at: "" },

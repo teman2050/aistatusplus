@@ -5,6 +5,65 @@ use tiny_http::{Header, Method, Request, Response, Server};
 
 pub(crate) type Resp = Response<std::io::Cursor<Vec<u8>>>;
 
+#[derive(Default, serde::Deserialize)]
+struct AdditionalLimitsPayload {
+    #[serde(default, rename = "additionalLimits")]
+    limits: Option<Vec<crate::store::AdditionalQuotaLimit>>,
+}
+
+impl AdditionalLimitsPayload {
+    fn valid(&self) -> bool {
+        self.limits.as_ref().is_none_or(|limits| {
+            let mut ids = std::collections::HashSet::new();
+            limits.len() <= 32 && limits.iter().all(|l| {
+                !l.id.is_empty() && l.id.len() <= 64
+                    && l.id.bytes().all(|c| c.is_ascii_alphanumeric() || b"_:-".contains(&c))
+                    && ids.insert(&l.id) && !l.label.trim().is_empty() && l.label.len() <= 64
+                    && !l.label.chars().any(char::is_control)
+                    && (0.0..=100.0).contains(&l.used) && (0..=253402300799).contains(&l.reset)
+            })
+        })
+    }
+
+    fn apply(self, quota: &mut crate::store::QuotaUsage) {
+        if let Some(limits) = self.limits {
+            quota.additional_limits = limits;
+            quota.limits_updated_at = chrono::Utc::now().timestamp();
+        }
+    }
+}
+
+#[cfg(test)]
+mod additional_limit_tests {
+    use super::*;
+
+    #[test]
+    fn provider_limits_roundtrip_and_invalid_updates_leave_snapshot_untouched() {
+        let store = Arc::new(Mutex::new(Store::new()));
+        let port = start(store.clone(), &[7981, 7983, 7985]).unwrap();
+        for (route, id) in [("claude-usage", "claude_code"), ("chatgpt-usage", "codex"), ("cursor-usage", "cursor")] {
+            let url = format!("http://127.0.0.1:{port}/api/{route}");
+            let valid = serde_json::json!({"additionalLimits":[{"id":"pool_week","label":"Pool 7d","used":12.5,"reset":0}]});
+            ureq::post(&url).send_string(&valid.to_string()).unwrap();
+            let before = store.lock().unwrap().quota_usage_for(id).unwrap();
+            assert_eq!(before.additional_limits[0].used, 12.5);
+            assert!(before.limits_updated_at > 0);
+            for limits in [
+                serde_json::json!([{"id":"pool_week","label":"Pool","used":101,"reset":0}]),
+                serde_json::json!([{"id":"pool_week","label":"Pool","used":null,"reset":0}]),
+                serde_json::json!([valid["additionalLimits"][0], valid["additionalLimits"][0]]),
+            ] {
+                let response = ureq::post(&url).send_string(&serde_json::json!({"additionalLimits":limits}).to_string());
+                assert!(matches!(response, Err(ureq::Error::Status(400, _))));
+                assert_eq!(store.lock().unwrap().quota_usage_for(id).unwrap(), before);
+            }
+            let body = ureq::get(&format!("http://127.0.0.1:{port}/api/tools")).call().unwrap().into_string().unwrap();
+            let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(json["quota_usage"][id]["additional_limits"][0]["used"], 12.5);
+        }
+    }
+}
+
 pub(crate) fn json_response(status: u16, body: String) -> Resp {
     let mut resp = Response::from_string(body).with_status_code(status);
     for (key, value) in [
@@ -16,6 +75,29 @@ pub(crate) fn json_response(status: u16, body: String) -> Resp {
         resp.add_header(Header::from_bytes(key.as_bytes(), value.as_bytes()).unwrap());
     }
     resp
+}
+
+/// Claude Code status lines report the quota snapshot from that terminal's last API response.
+/// With multiple/idle terminals, an older percentage can therefore arrive after a newer one.
+/// Usage is monotonic inside one provider window, so keep the high-water mark for the same reset
+/// and reject reports from an older reset. A later reset identifies a genuinely new window and
+/// is the only case where the percentage may move backwards.
+fn merge_claude_window(
+    current_used: f64,
+    current_reset: i64,
+    incoming_used: f64,
+    incoming_reset: i64,
+) -> (f64, i64) {
+    if current_reset <= 0 {
+        return (incoming_used, incoming_reset);
+    }
+    if incoming_reset <= 0 || incoming_reset == current_reset {
+        return (current_used.max(incoming_used), current_reset);
+    }
+    if incoming_reset < current_reset {
+        return (current_used, current_reset);
+    }
+    (incoming_used, incoming_reset)
 }
 
 fn handle(req: &mut Request, store: &Arc<Mutex<Store>>) -> Resp {
@@ -49,7 +131,7 @@ fn handle(req: &mut Request, store: &Arc<Mutex<Store>>) -> Resp {
             s.purge(now);
             json_response(
                 200,
-                serde_json::json!({"tools": s.tools_snapshot(), "network": s.network()})
+                serde_json::json!({"tools": s.tools_snapshot(), "network": s.network(), "quota_usage": s.quota_usage_snapshot()})
                     .to_string(),
             )
         }
@@ -77,7 +159,6 @@ fn handle(req: &mut Request, store: &Arc<Mutex<Store>>) -> Resp {
             // 那时必须【原样保留】已存的读数 —— 不能把它清成 0。
             #[derive(serde::Deserialize)]
             struct CursorQuota {
-                #[serde(default)]
                 percent: f64,
                 #[serde(default, rename = "resetsAtMs")]
                 resets_at_ms: i64,
@@ -90,6 +171,8 @@ fn handle(req: &mut Request, store: &Arc<Mutex<Store>>) -> Resp {
             }
             #[derive(serde::Deserialize)]
             struct Payload {
+                #[serde(flatten)]
+                extra: AdditionalLimitsPayload,
                 #[serde(default)]
                 events: Option<Vec<crate::usage::CursorEvent>>,
                 #[serde(default)]
@@ -97,16 +180,19 @@ fn handle(req: &mut Request, store: &Arc<Mutex<Store>>) -> Resp {
             }
             match serde_json::from_str::<Payload>(&body) {
                 Ok(p) => {
+                    if !p.extra.valid() || p.quota.as_ref().is_some_and(|q| !(0.0..=100.0).contains(&q.percent)) {
+                        return json_response(400, r#"{"ok":false,"error":"invalid percent"}"#.to_string());
+                    }
                     let mut s = store.lock().unwrap();
+                    let has_limits = p.extra.limits.is_some();
+                    let mut updated = s.quota_usage_for("cursor").unwrap_or_default();
+                    p.extra.apply(&mut updated);
                     if let Some(q) = &p.quota {
+                        updated.month_used = q.percent;
+                        updated.month_reset = if q.resets_at_ms > 0 { q.resets_at_ms / 1000 } else { 0 };
                         s.set_quota_usage(
                             "cursor",
-                            Some(crate::store::QuotaUsage {
-                                month_used: q.percent,
-                                // ms -> s; 0 stays 0 ("unknown"), never a 1970 timestamp
-                                month_reset: if q.resets_at_ms > 0 { q.resets_at_ms / 1000 } else { 0 },
-                                ..Default::default()
-                            }),
+                            Some(updated),
                         );
                         // Overwrite the month window's per-window token with the userscript's
                         // cycle sum (authoritative snapshot). Must run after set_quota_usage, which
@@ -114,6 +200,8 @@ fn handle(req: &mut Request, store: &Arc<Mutex<Store>>) -> Resp {
                         if let Some(ct) = q.cycle_tokens {
                             s.set_window_tokens("cursor", ct);
                         }
+                    } else if has_limits {
+                        s.set_quota_usage("cursor", Some(updated));
                     }
                     // 字段缺席 = 网页事件请求本轮失败，保留旧 token；Some([]) = 网页成功确认
                     // 当前周期没有事件，才允许权威清零。两者不能用 serde default 混在一起。
@@ -140,13 +228,14 @@ fn handle(req: &mut Request, store: &Arc<Mutex<Store>>) -> Resp {
             }
             #[derive(serde::Deserialize)]
             struct Win {
-                #[serde(default)]
                 percent: f64,
                 #[serde(default, rename = "resetsAt")]
                 resets_at: Option<String>,
             }
             #[derive(serde::Deserialize)]
             struct Payload {
+                #[serde(flatten)]
+                extra: AdditionalLimitsPayload,
                 #[serde(default)]
                 session: Option<Win>,
                 #[serde(default)]
@@ -178,13 +267,14 @@ fn handle(req: &mut Request, store: &Arc<Mutex<Store>>) -> Resp {
                     if p.session.is_none()
                         && p.weekly.is_none()
                         && p.promotional_credit.is_none()
+                        && p.extra.limits.is_none()
                     {
                         return json_response(
                             400,
                             r#"{"ok":false,"error":"no Claude usage data"}"#.to_string(),
                         );
                     }
-                    if p
+                    if !p.extra.valid() || p
                         .session
                         .iter()
                         .chain(p.weekly.iter())
@@ -204,15 +294,16 @@ fn handle(req: &mut Request, store: &Arc<Mutex<Store>>) -> Resp {
                     let mut q = s
                         .quota_usage_for("claude_code")
                         .unwrap_or_default();
+                    p.extra.apply(&mut q);
                     if p.session.is_some() {
                         let (used, reset) = epoch(&p.session);
-                        q.h5_used = used;
-                        q.h5_reset = reset;
+                        (q.h5_used, q.h5_reset) =
+                            merge_claude_window(q.h5_used, q.h5_reset, used, reset);
                     }
                     if p.weekly.is_some() {
                         let (used, reset) = epoch(&p.weekly);
-                        q.week_used = used;
-                        q.week_reset = reset;
+                        (q.week_used, q.week_reset) =
+                            merge_claude_window(q.week_used, q.week_reset, used, reset);
                     }
                     if let Some(credit) = p.promotional_credit {
                         let credit = credit.trim();
@@ -253,6 +344,8 @@ fn handle(req: &mut Request, store: &Arc<Mutex<Store>>) -> Resp {
             }
             #[derive(serde::Deserialize)]
             struct Payload {
+                #[serde(flatten)]
+                extra: AdditionalLimitsPayload,
                 #[serde(default)]
                 session: Option<Win>,
                 #[serde(default)]
@@ -263,6 +356,12 @@ fn handle(req: &mut Request, store: &Arc<Mutex<Store>>) -> Resp {
                 reset_credits_total_earned: Option<u32>,
                 #[serde(default, rename = "resetCreditsExpireAt")]
                 reset_credits_expire_at: Option<String>,
+                #[serde(
+                    default,
+                    rename = "promotionalCredit",
+                    alias = "currentBalance"
+                )]
+                promotional_credit: Option<String>,
             }
             let epoch = |w: &Win| {
                 w.resets_at
@@ -277,13 +376,15 @@ fn handle(req: &mut Request, store: &Arc<Mutex<Store>>) -> Resp {
                         && p.weekly.is_none()
                         && p.reset_credits.is_none()
                         && p.reset_credits_total_earned.is_none()
+                        && p.promotional_credit.is_none()
+                        && p.extra.limits.is_none()
                     {
                         return json_response(
                             400,
                             r#"{"ok":false,"error":"no ChatGPT usage data"}"#.to_string(),
                         );
                     }
-                    if p
+                    if !p.extra.valid() || p
                         .session
                         .iter()
                         .chain(p.weekly.iter())
@@ -296,6 +397,8 @@ fn handle(req: &mut Request, store: &Arc<Mutex<Store>>) -> Resp {
                     }
                     let mut s = store.lock().unwrap();
                     let mut q = s.quota_usage_for("codex").unwrap_or_default();
+                    let has_promotional_credit = p.promotional_credit.is_some();
+                    p.extra.apply(&mut q);
                     if let Some(session) = p.session {
                         q.h5_used = session.percent;
                         q.h5_reset = epoch(&session);
@@ -314,6 +417,7 @@ fn handle(req: &mut Request, store: &Arc<Mutex<Store>>) -> Resp {
                             );
                         }
                         q.reset_credits = Some(reset_credits);
+                        if reset_credits == 0 { q.reset_credit_cards.clear(); }
                         q.reset_credits_expire_at = p
                             .reset_credits_expire_at
                             .as_deref()
@@ -324,7 +428,23 @@ fn handle(req: &mut Request, store: &Arc<Mutex<Store>>) -> Resp {
                     if let Some(total_earned) = p.reset_credits_total_earned {
                         q.reset_credits_total_earned = Some(total_earned);
                     }
-                    if p.reset_credits.is_some() || p.reset_credits_total_earned.is_some() {
+                    if let Some(credit) = p.promotional_credit {
+                        let credit = credit.trim();
+                        if credit.is_empty()
+                            || credit.len() > 32
+                            || credit.chars().any(char::is_control)
+                        {
+                            return json_response(
+                                400,
+                                r#"{"ok":false,"error":"invalid promotional credit"}"#.to_string(),
+                            );
+                        }
+                        q.promotional_credit = Some(credit.to_string());
+                    }
+                    if p.reset_credits.is_some()
+                        || p.reset_credits_total_earned.is_some()
+                        || has_promotional_credit
+                    {
                         q.extras_updated_at = chrono::Utc::now().timestamp();
                     }
                     s.set_quota_usage("codex", Some(q));
@@ -368,6 +488,28 @@ pub fn start(store: Arc<Mutex<Store>>, ports: &[u16]) -> Option<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_provider_percentages_do_not_create_quota_snapshots() {
+        let store = Arc::new(Mutex::new(Store::new()));
+        let port = start(store.clone(), &[7961, 7962, 7963]).expect("bind test port");
+        for (path, body) in [
+            ("cursor", r#"{"quota":{}}"#),
+            ("cursor", r#"{"quota":{"percent":-1}}"#),
+            ("cursor", r#"{"quota":{"percent":101}}"#),
+            ("claude", r#"{"session":{}}"#),
+            ("claude", r#"{"session":{"percent":null}}"#),
+            ("chatgpt", r#"{"session":{}}"#),
+        ] {
+            let result = ureq::post(&format!("http://127.0.0.1:{port}/api/{path}-usage"))
+                .set("Content-Type", "application/json")
+                .send_string(body);
+            assert!(matches!(result, Err(ureq::Error::Status(400, _))), "{path}: {body}");
+        }
+        for tool in ["cursor", "claude_code", "codex"] {
+            assert!(store.lock().unwrap().quota_usage_for(tool).is_none());
+        }
+    }
 
     #[test]
     fn cursor_usage_endpoint_folds_into_the_ledger() {
@@ -564,6 +706,64 @@ mod tests {
     }
 
     #[test]
+    fn claude_stale_statusline_cannot_roll_back_the_same_window() {
+        let store = Arc::new(Mutex::new(Store::new()));
+        let port = start(store.clone(), &[7949, 7950, 7952]).expect("bind a test port");
+        let post = |body: String| {
+            ureq::post(&format!("http://127.0.0.1:{port}/api/claude-usage"))
+                .set("Content-Type", "application/json")
+                .send_string(&body)
+                .expect("POST claude-usage")
+        };
+        let session_reset = "2026-08-20T15:00:00Z";
+        let weekly_reset = "2026-08-24T00:00:00Z";
+
+        post(serde_json::json!({
+            "session": {"percent": 37, "resetsAt": session_reset},
+            "weekly": {"percent": 55, "resetsAt": weekly_reset}
+        }).to_string());
+        // An idle Claude Code terminal can keep rendering an older snapshot for these same
+        // account-wide windows. Neither percentage may move backwards.
+        post(serde_json::json!({
+            "session": {"percent": 4, "resetsAt": session_reset},
+            "weekly": {"percent": 12, "resetsAt": weekly_reset}
+        }).to_string());
+
+        let q = store.lock().unwrap().quota_usage_for("claude_code").unwrap();
+        assert_eq!(q.h5_used, 37.0);
+        assert_eq!(q.week_used, 55.0);
+    }
+
+    #[test]
+    fn claude_later_reset_starts_a_new_window_and_rejects_the_old_one() {
+        let store = Arc::new(Mutex::new(Store::new()));
+        let port = start(store.clone(), &[7954, 7956, 7958]).expect("bind a test port");
+        let post = |percent: f64, resets_at: &str| {
+            let body = serde_json::json!({
+                "session": {"percent": percent, "resetsAt": resets_at}
+            }).to_string();
+            ureq::post(&format!("http://127.0.0.1:{port}/api/claude-usage"))
+                .set("Content-Type", "application/json")
+                .send_string(&body)
+                .expect("POST claude-usage");
+        };
+
+        post(91.0, "2026-08-20T15:00:00Z");
+        post(3.0, "2026-08-20T20:00:00Z");
+        post(99.0, "2026-08-20T15:00:00Z");
+
+        let q = store.lock().unwrap().quota_usage_for("claude_code").unwrap();
+        assert_eq!(q.h5_used, 3.0, "new reset must allow a real quota drop");
+        assert_eq!(
+            q.h5_reset,
+            chrono::DateTime::parse_from_rfc3339("2026-08-20T20:00:00Z")
+                .unwrap()
+                .timestamp(),
+            "older window must stay rejected"
+        );
+    }
+
+    #[test]
     fn chatgpt_web_quota_becomes_the_account_wide_authority() {
         let store = Arc::new(Mutex::new(Store::new()));
         let future = chrono::Utc::now() + chrono::Duration::days(5);
@@ -579,7 +779,8 @@ mod tests {
             },
             "resetCredits": 1,
             "resetCreditsTotalEarned": 7,
-            "resetCreditsExpireAt": (future + chrono::Duration::days(7)).to_rfc3339()
+            "resetCreditsExpireAt": (future + chrono::Duration::days(7)).to_rfc3339(),
+            "promotionalCredit": "$102.30"
         })
         .to_string();
         let resp = ureq::post(&format!("http://127.0.0.1:{port}/api/chatgpt-usage"))
@@ -597,6 +798,7 @@ mod tests {
         assert_eq!(q.reset_credits, Some(1));
         assert_eq!(q.reset_credits_total_earned, Some(7));
         assert!(q.reset_credits_expire_at > q.week_reset);
+        assert_eq!(q.promotional_credit.as_deref(), Some("$102.30"));
         assert!(q.extras_updated_at > 0);
 
         store.lock().unwrap().set_quota_usage_fallback(
