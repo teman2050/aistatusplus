@@ -1,6 +1,7 @@
 import React from "react";
 import ReactDOM from "react-dom/client";
 import App from "./App";
+import HudOverlay from "./HudOverlay";
 import Panel from "./Panel";
 import "./styles.css";
 import "./styles.win.css"; // Windows-only overrides, owned by the Windows maintainer
@@ -10,7 +11,7 @@ import "./styles.win.css"; // Windows-only overrides, owned by the Windows maint
 window.addEventListener("contextmenu", (e) => e.preventDefault());
 
 const surface = new URLSearchParams(window.location.search).get("surface");
-const Root = surface === "panel" ? Panel : App;
+const Root = surface === "panel" ? Panel : surface === "hud" ? HudOverlay : App;
 
 ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
   <React.StrictMode>

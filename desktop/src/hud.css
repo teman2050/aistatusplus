@@ -1,0 +1,685 @@
+@keyframes hud-running {
+  0%, 100% { opacity: 0.45; }
+  50% { opacity: 1; }
+}
+
+.hud-shell {
+  position: relative;
+  box-sizing: border-box;
+  width: 344px;
+  min-height: 92px;
+  overflow: hidden;
+  color: #e6eaf0;
+  background: #0b0e13;
+  border: 1px solid #1e2530;
+  border-radius: 12px;
+  box-shadow: 0 20px 46px rgba(0, 0, 0, 0.6), inset 0 1px 0 rgba(255, 255, 255, 0.045);
+  font-family: "Noto Sans SC", -apple-system, "Segoe UI", system-ui, sans-serif;
+  user-select: none;
+}
+
+.hud-shell *,
+.hud-shell *::before,
+.hud-shell *::after {
+  box-sizing: border-box;
+}
+
+.hud-strip {
+  display: flex;
+  align-items: stretch;
+  min-height: 90px;
+  padding: 10px 12px 11px;
+}
+
+.hud-summary-module {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.hud-quota-summary {
+  flex: none;
+  padding-right: 8px;
+}
+
+.hud-task-summary-block {
+  flex: 1;
+  padding: 0 8px;
+}
+
+.hud-token-summary {
+  flex: none;
+  padding-left: 8px;
+}
+
+.hud-strip-divider {
+  flex: none;
+  width: 1px;
+  background: #1a2028;
+}
+
+.hud-module-title {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  height: 10px;
+  color: #586372;
+  font: 400 8.5px/1 "JetBrains Mono", Consolas, ui-monospace, monospace;
+  letter-spacing: 0.16em;
+  cursor: pointer;
+}
+
+.hud-caret {
+  color: #39424f;
+  font-size: 7px;
+  letter-spacing: 0;
+}
+
+.hud-summary-cells {
+  display: flex;
+  gap: 4px;
+}
+
+.hud-summary-cells.devices {
+  justify-content: center;
+}
+
+.hud-summary-cell {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  color: #8b95a3;
+  font: 400 8.5px/1 "JetBrains Mono", Consolas, ui-monospace, monospace;
+}
+
+.hud-summary-cell.quota {
+  width: 46px;
+}
+
+.hud-summary-cell.device {
+  width: 34px;
+}
+
+.hud-summary-cell.token {
+  width: 38px;
+}
+
+.hud-summary-cell > strong {
+  color: #e6eaf0;
+  font-size: 12.5px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.hud-summary-cell.token > strong {
+  max-width: 38px;
+  overflow: hidden;
+  font-size: 11.5px;
+  text-overflow: clip;
+}
+
+.hud-cell-label {
+  display: flex;
+  align-items: baseline;
+  gap: 3px;
+}
+
+.hud-cell-label b {
+  font-weight: 500;
+}
+
+.hud-cell-label i {
+  color: #8b95a3;
+  font-style: normal;
+}
+
+.hud-summary-empty {
+  display: grid;
+  width: 72px;
+  height: 50px;
+  place-items: center;
+  color: #4b5563;
+  font: 500 12px/1 "JetBrains Mono", Consolas, monospace;
+}
+
+.hud-mini-gauge,
+.hud-status-ring,
+.hud-spark {
+  display: block;
+  overflow: visible;
+}
+
+.hud-gauge-ticks {
+  fill: none;
+  stroke: #333c4a;
+  stroke-width: 1.1;
+}
+
+.hud-gauge-track {
+  fill: none;
+  stroke: #161d29;
+  stroke-width: 3.2;
+}
+
+.hud-gauge-value {
+  fill: none;
+  stroke-width: 3.2;
+}
+
+.hud-gauge-needle {
+  fill: none;
+  stroke: #e6eaf0;
+  stroke-linecap: round;
+  stroke-width: 1.4;
+}
+
+.hud-status-ring circle {
+  fill: none;
+  stroke: #161d29;
+  stroke-width: 3;
+}
+
+.hud-status-ring path {
+  fill: none;
+  stroke-linecap: round;
+  stroke-width: 3;
+}
+
+.hud-spark-area {
+  fill: rgba(124, 134, 245, 0.11);
+}
+
+.hud-spark-line {
+  fill: none;
+  stroke: #7c86f5;
+  stroke-linejoin: round;
+  stroke-width: 1.2;
+}
+
+.hud-spark circle {
+  fill: #7c86f5;
+}
+
+.hud-detail {
+  padding: 7px 12px 9px;
+  border-top: 1px solid #161c26;
+}
+
+.hud-detail-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-bottom: 4px;
+  color: #4b5563;
+  font: 400 8.5px/1 "JetBrains Mono", Consolas, ui-monospace, monospace;
+  letter-spacing: 0.14em;
+}
+
+.hud-detail-title i {
+  flex: 1;
+  height: 1px;
+  background: #1b2230;
+}
+
+.hud-quota-group {
+  display: flex;
+  align-items: stretch;
+  gap: 7px;
+  min-height: 25px;
+  border-top: 1px solid #141a24;
+}
+
+.hud-quota-group:first-of-type {
+  border-top: 0;
+}
+
+.hud-brand-rail {
+  flex: none;
+  width: 2px;
+  margin: 5px 0;
+  background: var(--hud-accent);
+  border-radius: 1px;
+}
+
+.hud-quota-name {
+  display: flex;
+  flex: none;
+  align-items: center;
+  width: 70px;
+  overflow: hidden;
+  color: #c4cbd6;
+  font-size: 10.5px;
+  line-height: 1.3;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hud-quota-windows {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  flex-direction: column;
+}
+
+.hud-quota-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  height: 23px;
+  min-width: 0;
+  color: #7d8794;
+  font-family: "JetBrains Mono", Consolas, ui-monospace, monospace;
+  line-height: 1;
+}
+
+.hud-quota-row + .hud-quota-row {
+  border-top: 1px solid #141a24;
+}
+
+.hud-quota-row.empty {
+  color: #4b5563;
+  font-size: 9px;
+}
+
+.hud-window-name {
+  flex: none;
+  width: 15px;
+  color: #c4cbd6;
+  font-size: 9.5px;
+}
+
+.hud-progress {
+  display: block;
+  height: 3px;
+  overflow: hidden;
+  background: #222a36;
+  border-radius: 2px;
+}
+
+.hud-quota-row > .hud-progress {
+  flex: none;
+  width: 62px;
+}
+
+.hud-progress > i {
+  display: block;
+  height: 3px;
+  border-radius: 2px;
+}
+
+.hud-quota-percent {
+  flex: none;
+  width: 30px;
+  text-align: right;
+  font-size: 10.5px;
+  font-weight: 600;
+}
+
+.hud-reset {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: #5a6472;
+  font-size: 9px;
+  text-align: right;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hud-window-tokens {
+  flex: none;
+  width: 38px;
+  color: #7d8794;
+  font-size: 9px;
+  text-align: right;
+}
+
+.hud-node-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 23px;
+}
+
+.hud-node-dot {
+  flex: none;
+  width: 5px;
+  height: 5px;
+  background: #28303d;
+  border-radius: 50%;
+}
+
+.hud-node-dot.online {
+  background: #3fcf8e;
+}
+
+.hud-node-name {
+  color: #e6eaf0;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+}
+
+.hud-node-role {
+  color: #4b5563;
+  font: 400 9px/1 "JetBrains Mono", Consolas, ui-monospace, monospace;
+}
+
+.hud-node-groups {
+  margin-left: 2px;
+  padding-left: 8px;
+  border-left: 1px solid #1b2230;
+}
+
+.hud-tool-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 19px;
+}
+
+.hud-tool-head > span {
+  flex: none;
+  width: 2px;
+  height: 9px;
+  border-radius: 1px;
+}
+
+.hud-tool-head > b {
+  color: #98a2b3;
+  font-size: 10px;
+  font-weight: 400;
+  line-height: 1;
+}
+
+.hud-task-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  height: 23px;
+  padding-left: 9px;
+  min-width: 0;
+}
+
+.hud-task-row.empty,
+.hud-empty {
+  color: #4b5563;
+  font-size: 9px;
+}
+
+.hud-task-icon {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 11px;
+  height: 11px;
+}
+
+.hud-task-icon.running circle {
+  fill: none;
+  stroke: #3fcf8e;
+  stroke-dasharray: 17 8;
+  stroke-linecap: round;
+  stroke-width: 1.5;
+}
+
+.hud-task-icon.waiting,
+.hud-task-icon.error {
+  border: 1.4px solid currentColor;
+  border-radius: 50%;
+  font: 500 6.5px/1 "JetBrains Mono", Consolas, monospace;
+}
+
+.hud-task-icon.waiting {
+  color: #e0a82e;
+}
+
+.hud-task-icon.error {
+  color: #e5484d;
+}
+
+.hud-task-workspace {
+  flex: none;
+  max-width: 78px;
+  overflow: hidden;
+  color: #c4cbd6;
+  font: 400 10px/1 "JetBrains Mono", Consolas, ui-monospace, monospace;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hud-task-summary {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: #5a6472;
+  font-size: 9.5px;
+  line-height: 1;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hud-task-summary.waiting {
+  color: #e0a82e;
+}
+
+.hud-task-summary.error {
+  color: #e5484d;
+}
+
+.hud-task-elapsed,
+.hud-task-tokens {
+  color: #8b95a3;
+  font: 400 9.5px/1 "JetBrains Mono", Consolas, ui-monospace, monospace;
+}
+
+.hud-task-tokens {
+  flex: none;
+  width: 42px;
+  text-align: right;
+}
+
+.hud-token-detail {
+  padding-bottom: 10px;
+}
+
+.hud-token-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 20px;
+}
+
+.hud-token-title {
+  color: #4b5563;
+  font: 400 8.5px/1 "JetBrains Mono", Consolas, ui-monospace, monospace;
+  letter-spacing: 0.12em;
+}
+
+.hud-token-total {
+  color: #5a6472;
+  font: 400 9.5px/1 "JetBrains Mono", Consolas, ui-monospace, monospace;
+}
+
+.hud-token-total b {
+  color: #c4cbd6;
+  font-size: 11.5px;
+  font-weight: 500;
+}
+
+.hud-token-resets {
+  display: grid;
+  grid-template-columns: 36px repeat(3, minmax(0, 1fr));
+  align-items: center;
+  column-gap: 5px;
+  min-height: 18px;
+  border-top: 1px solid #141a24;
+  border-bottom: 1px solid #141a24;
+  color: #56606d;
+  font: 400 8px/1 "JetBrains Mono", Consolas, ui-monospace, monospace;
+}
+
+.hud-token-resets > span {
+  min-width: 0;
+  white-space: nowrap;
+}
+
+.hud-token-resets > span:first-child {
+  color: #414a57;
+  letter-spacing: 0.08em;
+}
+
+.hud-token-resets > span:not(:first-child) {
+  text-align: right;
+}
+
+.hud-token-resets b {
+  color: #8792a0;
+  font-weight: 500;
+}
+
+.hud-range {
+  display: flex;
+  margin-left: auto;
+  padding: 2px;
+  border: 1px solid #1f2733;
+  border-radius: 5px;
+}
+
+.hud-range button {
+  padding: 2px 4px;
+  color: #4b5563;
+  background: transparent;
+  border: 0;
+  border-radius: 3px;
+  font: 400 8.5px/1 "Noto Sans SC", "Segoe UI", sans-serif;
+  cursor: pointer;
+}
+
+.hud-range button.on {
+  color: #c4cbd6;
+  background: #1b2230;
+}
+
+.hud-token-chart {
+  display: block;
+  width: 318px;
+  height: 52px;
+}
+
+.hud-token-chart line {
+  stroke: #161d29;
+  stroke-width: 1;
+}
+
+.hud-token-chart .area {
+  fill: rgba(124, 134, 245, 0.1);
+}
+
+.hud-token-chart .line {
+  fill: none;
+  stroke: #7c86f5;
+  stroke-linejoin: round;
+  stroke-width: 1.3;
+}
+
+.hud-token-chart circle {
+  fill: #0b0e13;
+  stroke: #7c86f5;
+  stroke-width: 1.2;
+}
+
+.hud-axis {
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
+  color: #3f4855;
+  font: 400 8px/1 "JetBrains Mono", Consolas, ui-monospace, monospace;
+}
+
+.hud-axis span:nth-child(2) {
+  color: #5a6472;
+}
+
+.hud-axis span:last-child {
+  text-align: right;
+}
+
+.hud-usage-head,
+.hud-usage-row {
+  display: grid;
+  grid-template-columns: 84px minmax(0, 1fr) 42px 46px;
+  align-items: center;
+  column-gap: 6px;
+}
+
+.hud-usage-head {
+  height: 20px;
+  color: #4b5563;
+  font: 400 8px/1 "JetBrains Mono", Consolas, ui-monospace, monospace;
+  letter-spacing: 0.08em;
+}
+
+.hud-usage-head span:nth-last-child(-n + 2) {
+  text-align: right;
+}
+
+.hud-usage-row {
+  height: 23px;
+  color: #7d8794;
+  font: 400 9.5px/1 "JetBrains Mono", Consolas, ui-monospace, monospace;
+}
+
+.hud-usage-row + .hud-usage-row {
+  border-top: 1px solid #141a24;
+}
+
+.hud-usage-name {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  overflow: hidden;
+  color: #c4cbd6;
+  font-family: "Noto Sans SC", "Segoe UI", sans-serif;
+  font-size: 10.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hud-usage-name i {
+  flex: none;
+  width: 2px;
+  height: 11px;
+  border-radius: 1px;
+}
+
+.hud-usage-row > span:nth-last-child(-n + 2),
+.hud-usage-row > b {
+  text-align: right;
+}
+
+.hud-usage-row > b {
+  color: #c4cbd6;
+  font-size: 10px;
+  font-weight: 500;
+}
+
+.hud-version {
+  position: absolute;
+  right: 5px;
+  bottom: 3px;
+  color: #252d38;
+  font: 400 6px/1 "JetBrains Mono", Consolas, ui-monospace, monospace;
+  pointer-events: none;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .hud-node-dot.online {
+    animation: hud-running 2.8s ease-in-out infinite;
+    box-shadow: 0 0 6px rgba(63, 207, 142, 0.45);
+  }
+}

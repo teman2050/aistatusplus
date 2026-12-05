@@ -94,43 +94,338 @@ body {
   cursor: grab;
 }
 
+.board-title {
+  cursor: pointer; /* clicking the title cycles normal -> compact -> full */
+}
+
+.board-version {
+  margin-left: 4px;
+  color: var(--dim2);
+  font-weight: 500;
+  letter-spacing: 0;
+}
+
+.board-head-meta {
+  letter-spacing: 0;
+  font-weight: 500;
+}
+
+/* ===== full view: every computer + unified quota + token usage (mirrors the hardware screen) ===== */
+
+/* device group heading: a faint band, like the screen's grouped rows */
+.full-node-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 8px;
+  margin-bottom: 2px;
+  border-radius: 5px;
+  background: var(--card);
+}
+
+.full-node + .full-node {
+  margin-top: 10px;
+}
+
+.full-node-name {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--fg);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.full-node-offline {
+  flex: 0 0 auto;
+  font-size: 11px;
+  color: var(--dim2);
+}
+
+.full-sec {
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 0.5px solid var(--hair);
+}
+
+.full-sec-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 5px;
+}
+
+.full-sec-title {
+  font-size: 11px;
+  color: var(--dim2);
+}
+
+.full-sec-meta {
+  font-size: 11px;
+  color: var(--dim2);
+  font-variant-numeric: tabular-nums;
+}
+
+.full-sec-meta b {
+  color: var(--fg);
+  font-weight: 600;
+}
+
+.full-sec-sep {
+  padding: 0 5px;
+}
+
+.full-use-resets {
+  display: grid;
+  grid-template-columns: 42px repeat(3, minmax(0, 1fr));
+  align-items: center;
+  column-gap: 6px;
+  padding: 2px 5px;
+  border-top: 1px solid rgba(112, 156, 190, 0.08);
+  border-bottom: 1px solid rgba(112, 156, 190, 0.08);
+  color: var(--dim2);
+  font-size: 9px;
+  font-variant-numeric: tabular-nums;
+}
+
+.full-use-resets > span {
+  min-width: 0;
+  white-space: nowrap;
+}
+
+.full-use-resets > span:first-child {
+  opacity: 0.7;
+  letter-spacing: 0.08em;
+}
+
+.full-use-resets > span:not(:first-child) {
+  text-align: right;
+}
+
+.full-use-resets b {
+  color: var(--dim);
+  font-weight: 500;
+}
+
+/* quota groups + usage rows share the accent rail with .tool-section */
+.full-quota-group,
+.full-use-row {
+  position: relative;
+  align-items: center;
+  padding: 3px 2px 3px 12px;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.full-quota-group {
+  display: grid;
+  grid-template-columns: 74px minmax(0, 1fr);
+  column-gap: 6px;
+}
+
+.full-use-row {
+  display: grid;
+  grid-template-columns: 88px minmax(0, 1fr) 46px;
+  column-gap: 6px;
+}
+
+.full-quota-metrics {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.full-quota-metric {
+  display: grid;
+  /* label | gauge | pct | reset countdown | tokens burned in window */
+  grid-template-columns: 18px minmax(40px, 1fr) 30px 52px 46px;
+  column-gap: 4px;
+  align-items: center;
+  min-width: 0;
+}
+
+.full-quota-group::before,
+.full-use-row::before {
+  content: "";
+  position: absolute;
+  left: 2px;
+  top: 4px;
+  bottom: 4px;
+  width: 3px;
+  border-radius: 3px;
+  background: var(--accent, #6b6e75);
+}
+
+/* Tool names have a real column; gauges consume only the remaining middle width. */
+.full-quota-name,
+.full-use-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--dim);
+}
+
+.full-quota-win {
+  text-align: center;
+  color: var(--dim2);
+}
+
+.full-gauge {
+  width: auto;
+  min-width: 0;
+  box-sizing: border-box;
+  justify-self: stretch;
+  height: 6px;
+  border-radius: 3px;
+  background: var(--card);
+  border: 0.5px solid var(--card-border);
+  overflow: hidden;
+}
+
+.full-gauge-fill {
+  display: block;
+  height: 100%;
+  border-radius: 3px;
+  background: var(--green);
+}
+
+.full-gauge-fill.warn {
+  background: var(--yellow);
+}
+
+.full-gauge-fill.low {
+  background: var(--red);
+}
+
+/* Exhausted means 0% remaining: an empty track with a red outline, not a filled red bar. */
+.full-gauge.exhausted {
+  background: rgba(255, 80, 90, 0.12);
+  border-color: rgba(255, 80, 90, 0.4);
+}
+
+/* usage bars show share, not health — brand accent, never a status color */
+.full-gauge-fill.accent {
+  background: var(--accent, #6b6e75);
+}
+
+.full-quota-pct {
+  text-align: right;
+  font-weight: 600;
+  color: var(--green);
+}
+
+.full-quota-pct.warn {
+  color: var(--yellow);
+}
+
+.full-quota-pct.low {
+  color: var(--red);
+}
+
+.full-quota-reset {
+  min-width: 0;
+  text-align: right;
+  color: var(--dim2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.full-quota-reset.restored {
+  color: var(--green);
+}
+
+/* tokens burned inside this quota window (NOT the calendar-month ledger below) */
+.full-quota-tokens {
+  min-width: 0;
+  text-align: right;
+  color: var(--fg);
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* no reading yet: the row stays, the value is honestly absent */
+.full-quota-none {
+  grid-column: 1 / 6;
+  justify-self: end;
+  color: var(--dim2);
+}
+
+.full-reset-cards { margin-top: 5px; border: 1px solid var(--hair); border-radius: 5px; padding: 4px 6px; font-size: 10px; }
+.full-reset-cards summary { cursor: pointer; color: var(--fg); }
+.full-reset-cards summary > span { float: right; color: var(--dim); }
+.full-reset-cards summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.full-reset-card-info { display: grid; grid-template-columns: auto minmax(0,1fr); gap: 4px 8px; padding-top: 6px; color: var(--dim); }
+.full-reset-card-info > :nth-child(even) { text-align: right; overflow-wrap: anywhere; }
+.full-reset-card-item,.full-reset-card-note { grid-column: 1 / -1; }
+.full-reset-card-item { display: flex; flex-direction: column; gap: 2px; border-top: 1px solid var(--hair); padding-top: 4px; }
+.full-reset-card-info .full-reset-card-item { text-align: left; }
+.full-quota-extra {
+  display: grid;
+  grid-template-columns: 52px minmax(0, 1fr) auto;
+  column-gap: 5px;
+  align-items: center;
+  min-width: 0;
+  color: var(--dim2);
+}
+
+.full-quota-limit {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 2px 5px;
+  min-width: 0;
+  font-size: 10px;
+}
+.full-quota-limit > span:first-child { overflow-wrap: anywhere; }
+.full-quota-limit > span:last-child { grid-column: 1 / -1; color: var(--dim2); }
+
+.full-quota-extra-value {
+  color: var(--fg);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.full-quota-extra-expiry {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: right;
+}
+
+.full-use-total {
+  text-align: right;
+  color: var(--fg);
+  font-weight: 600;
+}
+
+/* why the other machines are missing (bad relay token / relay down) */
+.full-note {
+  margin-bottom: 8px;
+  padding: 4px 6px;
+  border-radius: 5px;
+  background: var(--card);
+  color: var(--yellow);
+  font-size: 11px;
+}
+
 /* compact small window: only the top bar remains; drop the divider and bottom margin */
 .board-header.compact-bar {
+  justify-content: flex-end;
+  font-size: 9px;
+  line-height: 1;
   padding: 2px;
   margin-bottom: 0;
   border-bottom: none;
 }
 
-.bar-badges {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.bar-overflow {
-  color: var(--dim);
-  font-size: 11px;
-  letter-spacing: 0;
-}
-
-.collapse-btn {
-  background: rgba(255, 255, 255, 0.05);
-  border: none;
-  border-radius: 7px;
-  color: var(--dim);
-  font-size: 13px;
-  cursor: pointer;
-  padding: 0;
-  min-width: 28px;
-  height: 20px;
-  line-height: 1;
-  text-align: center;
-  transition: background 0.15s ease, color 0.15s ease;
-}
-
-.collapse-btn:hover {
-  color: var(--fg);
-  background: rgba(255, 255, 255, 0.11);
+.board-header.compact-bar .compact-version {
+  margin-left: 0;
 }
 
 /* tools: no inner card, just the brand accent bar + a hairline between tools, avoiding a doubled "outer frame + inner panel" */
@@ -234,16 +529,6 @@ body {
 
 .idle-text {
   color: var(--dim);
-}
-
-/* tool-level quota row: text isn't dimmed, shown prominently as an error notice */
-.quota-text {
-  flex: 1 1 auto;
-  color: var(--fg);
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
 
 .task-row {
@@ -358,23 +643,11 @@ body {
   font-variant-numeric: tabular-nums;
 }
 
-/* approaching-limit warning row (Codex 5h / weekly), before the account is actually blocked:
-   amber, a plain warning glyph (no ring) — deliberately calmer than the red exhausted clock. */
-.quota-warn-icon {
-  border: none;
+.quota-warning-icon {
+  flex: 0 0 18px;
+  width: 18px;
+  height: 18px;
   color: var(--yellow);
-  font-size: 14px;
-  font-weight: 700;
-}
-
-.quota-warn-text {
-  flex: 1 1 auto;
-  color: var(--yellow);
-  font-size: 12px;
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
 
 .status-icon.stale {
@@ -401,13 +674,6 @@ body {
   color: var(--red);
 }
 
-.compact-icons {
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  flex-wrap: wrap;
-}
-
 @keyframes blink {
   50% { opacity: 0.15; }
 }
@@ -428,13 +694,28 @@ body {
   border-radius: 14px;
   height: 100%;
   box-sizing: border-box;
-  overflow-y: auto;
-  scrollbar-width: none;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
   color: var(--fg);
   font-size: 12px;
 }
 
+.panel-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: none;
+}
+
+.panel-scroll::-webkit-scrollbar {
+  display: none;
+}
+
 .panel-head {
+  flex: 0 0 auto;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -500,12 +781,6 @@ body {
   font-size: 11px;
   color: var(--dim);
   margin-bottom: 6px;
-}
-
-.panel-empty {
-  color: var(--dim);
-  font-size: 12px;
-  padding: 2px 0 4px;
 }
 
 /* onboarding when no tools are detected */
@@ -673,10 +948,13 @@ body {
 }
 
 .panel-foot {
+  flex: 0 0 auto;
   display: flex;
   align-items: center;
   justify-content: space-between;
   padding: 13px 18px;
+  border-top: 0.5px solid var(--hair);
+  background: var(--panel-bg);
 }
 
 .panel-note {

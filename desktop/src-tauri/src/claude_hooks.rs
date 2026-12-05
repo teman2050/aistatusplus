@@ -1,5 +1,6 @@
 //! Manage AIStatus+'s own hook entries in Claude Code's global settings
-//! (~/.claude/settings.json), so packaged builds connect to Claude Code out of the box
+//! (`$CLAUDE_CONFIG_DIR/settings.json`, or `~/.claude/settings.json` by default), so
+//! packaged builds connect to Claude Code out of the box
 //! without Python or the repo installer scripts.
 //!
 //! Ownership rule: only entries whose command ends with `--hook claude-plus` (this app
@@ -9,6 +10,7 @@
 //! are preserved as-is, including key order (serde_json's preserve_order keeps layout stable).
 
 use serde_json::{json, Map, Value};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 /// Same event set as scripts/install-claude-hooks.py.
@@ -34,12 +36,142 @@ pub(crate) fn home_dir() -> PathBuf {
         .unwrap_or_default()
 }
 
+fn resolve_config_dir(home: &Path, configured: Option<OsString>) -> PathBuf {
+    configured
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".claude"))
+}
+
+/// Claude Code relocates both settings and transcripts when CLAUDE_CONFIG_DIR is set.
+/// The reported failure was on Windows (`P:\...`), but the environment-variable lookup
+/// and `PathBuf` handling are deliberately platform-neutral: macOS keeps `$HOME/.claude`
+/// unless its own `$CLAUDE_CONFIG_DIR` is set. Keep this resolver shared with the transcript
+/// watcher so the two detection paths cannot silently point at different installations.
+pub(crate) fn claude_config_dir() -> PathBuf {
+    resolve_config_dir(&home_dir(), std::env::var_os("CLAUDE_CONFIG_DIR"))
+}
+
 fn settings_path() -> PathBuf {
-    home_dir().join(".claude").join("settings.json")
+    claude_config_dir().join("settings.json")
 }
 
 fn hook_command(exe: &Path) -> String {
     format!("\"{}\" --hook claude-plus", exe.display())
+}
+
+const STATUSLINE_MARKER: &str = "--hook claude-status-plus";
+const STATUSLINE_CHAIN_ARG: &str = "--chain-hex";
+
+fn hex_encode(value: &str) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(value.len() * 2);
+    for byte in value.as_bytes() {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+fn hex_decode(value: &str) -> Option<String> {
+    if value.len() % 2 != 0 {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(value.len() / 2);
+    for pair in value.as_bytes().chunks_exact(2) {
+        let pair = std::str::from_utf8(pair).ok()?;
+        bytes.push(u8::from_str_radix(pair, 16).ok()?);
+    }
+    String::from_utf8(bytes).ok()
+}
+
+fn statusline_command(exe: &Path, chained: Option<&str>) -> String {
+    let mut command = format!("\"{}\" {STATUSLINE_MARKER}", exe.display());
+    if let Some(chained) = chained.filter(|command| !command.trim().is_empty()) {
+        command.push_str(&format!(" {STATUSLINE_CHAIN_ARG} {}", hex_encode(chained)));
+    }
+    command
+}
+
+fn is_our_statusline(value: &Value) -> bool {
+    value["command"]
+        .as_str()
+        .is_some_and(|command| command.contains(STATUSLINE_MARKER))
+}
+
+fn statusline_exe(value: &Value) -> Option<String> {
+    let command = value["command"].as_str()?.trim();
+    if let Some(rest) = command.strip_prefix('"') {
+        return rest.split('"').next().map(str::to_string);
+    }
+    command
+        .split_once(STATUSLINE_MARKER)
+        .map(|(exe, _)| exe.trim().to_string())
+}
+
+fn statusline_chain(value: &Value) -> Option<String> {
+    let command = value["command"].as_str()?;
+    let (_, encoded) = command.split_once(&format!(" {STATUSLINE_CHAIN_ARG} "))?;
+    hex_decode(encoded.trim())
+}
+
+/// Claude Code >=2.1.80 exposes account quota percentages to status-line commands. Install an
+/// invisible collector so quota moves while Code is running even when claude.ai/Chrome is closed.
+/// A pre-existing user status line is re-run by the hook client and restored exactly on uninstall.
+fn sync_statusline(root: &mut Value, exe: &Path, enabled: bool) {
+    let Some(object) = root.as_object_mut() else {
+        return;
+    };
+
+    if !enabled {
+        let Some(current) = object.get("statusLine") else {
+            return;
+        };
+        if !is_our_statusline(current) {
+            return;
+        }
+        if let Some(original) = statusline_chain(current) {
+            if let Some(statusline) = object.get_mut("statusLine").and_then(Value::as_object_mut) {
+                statusline.insert("command".to_string(), Value::String(original));
+            }
+        } else {
+            object.remove("statusLine");
+        }
+        return;
+    }
+
+    match object.get_mut("statusLine") {
+        None | Some(Value::Null) => {
+            object.insert(
+                "statusLine".to_string(),
+                json!({"type": "command", "command": statusline_command(exe, None)}),
+            );
+        }
+        Some(current) if is_our_statusline(current) => {
+            let live_exe = statusline_exe(current)
+                .is_some_and(|path| !path.contains("asb_statusline.py") && Path::new(&path).is_file());
+            if !live_exe {
+                let chained = statusline_chain(current);
+                current["command"] = Value::String(statusline_command(exe, chained.as_deref()));
+            }
+        }
+        Some(current) => {
+            let Some(statusline) = current.as_object_mut() else {
+                return;
+            };
+            if statusline
+                .get("type")
+                .and_then(Value::as_str)
+                .is_some_and(|kind| kind != "command")
+            {
+                return;
+            }
+            let Some(command) = statusline.get("command").and_then(Value::as_str) else {
+                return;
+            };
+            let wrapped = statusline_command(exe, Some(command));
+            statusline.insert("command".to_string(), Value::String(wrapped));
+        }
+    }
 }
 
 /// An entry is ours only when a hook command is this app in `claude-plus` hook mode. The
@@ -147,6 +279,8 @@ fn apply(path: &Path, exe: &Path, enabled: bool) -> std::io::Result<bool> {
         }
     }
 
+    sync_statusline(&mut root, exe, enabled);
+
     let mut updated = serde_json::to_string_pretty(&root).unwrap_or(original.clone());
     updated.push('\n');
     if updated == original {
@@ -248,6 +382,7 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("tool_hook.py"));
+        assert!(is_our_statusline(&root["statusLine"]));
     }
 
     #[test]
@@ -273,6 +408,7 @@ mod tests {
         assert_eq!(hooks.len(), 1, "only the foreign event key remains");
         assert_eq!(root["hooks"]["PreToolUse"].as_array().unwrap().len(), 1);
         assert_eq!(root["otherSetting"], true);
+        assert!(root.get("statusLine").is_none());
     }
 
     #[test]
@@ -328,6 +464,57 @@ mod tests {
     }
 
     #[test]
+    fn existing_statusline_is_chained_and_restored_exactly() {
+        let dir = TempDir::new("statusline_chain");
+        let exe = fake_exe(&dir);
+        let settings = dir.path("settings.json");
+        let original = "jq -r '.model.display_name'";
+        fs::write(
+            &settings,
+            serde_json::to_string_pretty(&json!({
+                "statusLine": {
+                    "type": "command",
+                    "command": original,
+                    "padding": 2,
+                    "refreshInterval": 10
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        assert!(apply(&settings, &exe, true).unwrap());
+        let installed: Value = serde_json::from_str(&fs::read_to_string(&settings).unwrap()).unwrap();
+        assert!(is_our_statusline(&installed["statusLine"]));
+        assert_eq!(statusline_chain(&installed["statusLine"]).as_deref(), Some(original));
+        assert_eq!(installed["statusLine"]["padding"], 2);
+        assert_eq!(installed["statusLine"]["refreshInterval"], 10);
+
+        assert!(apply(&settings, &exe, false).unwrap());
+        let restored: Value = serde_json::from_str(&fs::read_to_string(&settings).unwrap()).unwrap();
+        assert_eq!(restored["statusLine"]["command"], original);
+        assert_eq!(restored["statusLine"]["padding"], 2);
+        assert_eq!(restored["statusLine"]["refreshInterval"], 10);
+    }
+
+    #[test]
+    fn foreign_non_command_statusline_is_left_untouched() {
+        let dir = TempDir::new("statusline_foreign");
+        let exe = fake_exe(&dir);
+        let settings = dir.path("settings.json");
+        let foreign = json!({"type": "plugin", "command": "foreign-status"});
+        fs::write(
+            &settings,
+            serde_json::to_string_pretty(&json!({"statusLine": foreign})).unwrap(),
+        )
+        .unwrap();
+
+        assert!(apply(&settings, &exe, true).unwrap());
+        let root: Value = serde_json::from_str(&fs::read_to_string(&settings).unwrap()).unwrap();
+        assert_eq!(root["statusLine"], foreign);
+    }
+
+    #[test]
     fn unparseable_settings_are_left_untouched() {
         let dir = TempDir::new("badjson");
         let exe = fake_exe(&dir);
@@ -335,5 +522,33 @@ mod tests {
         fs::write(&settings, "{ not json").unwrap();
         assert!(!apply(&settings, &exe, true).unwrap());
         assert_eq!(fs::read_to_string(&settings).unwrap(), "{ not json");
+    }
+
+    #[test]
+    fn config_dir_uses_claude_override_when_present() {
+        let home = Path::new("C:/Users/Test");
+        assert_eq!(
+            resolve_config_dir(home, Some(OsString::from("P:/Claude/config"))),
+            PathBuf::from("P:/Claude/config")
+        );
+    }
+
+    #[test]
+    fn config_dir_falls_back_to_home_dot_claude() {
+        let windows_home = Path::new("C:/Users/Test");
+        assert_eq!(
+            resolve_config_dir(windows_home, None),
+            PathBuf::from("C:/Users/Test/.claude")
+        );
+        assert_eq!(
+            resolve_config_dir(windows_home, Some(OsString::new())),
+            PathBuf::from("C:/Users/Test/.claude")
+        );
+
+        let macos_home = Path::new("/Users/test");
+        assert_eq!(
+            resolve_config_dir(macos_home, None),
+            PathBuf::from("/Users/test/.claude")
+        );
     }
 }

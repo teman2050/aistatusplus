@@ -39,7 +39,7 @@ When adding a new tool, look for a signal source in this order:
 ## 3. Detection recipes for the integrated tools (verified)
 
 ### 3.1 Claude Code — hooks (most complete, ~95%)
-Configure the hooks in `~/.claude/settings.json` to call `asb_hook.py`:
+Configure the hooks in `%CLAUDE_CONFIG_DIR%\settings.json` on Windows or `$CLAUDE_CONFIG_DIR/settings.json` on macOS/Linux, with `~/.claude/settings.json` as the default, to call `asb_hook.py`:
 
 | hook | -> unified event |
 |---|---|
@@ -56,7 +56,7 @@ Configure the hooks in `~/.claude/settings.json` to call `asb_hook.py`:
 
 - **Heartbeat**: task events carry `transcript_path`; the server stats its mtime every second — a file modified recently = the session is alive (thinking/streaming), so it isn't misjudged as lost.
 - **Quota**: scan the transcript tail for `isApiErrorMessage` containing "session/usage limit" (excluding transient throttles like 429/overloaded/rate limit), and parse "resets 9:30pm" for the reset time; **bidirectional**: once the limit clears and the session is active, paused -> running.
-- **No-hook fallback**: `claude.rs` scans recent local transcripts under `~/.claude/projects` for active usage-limit blocks. This covers Claude Code installs where another hook manager is present but AI STATUS is not registered.
+- **No-hook fallback**: `claude.rs` scans recent local transcripts under `%CLAUDE_CONFIG_DIR%\projects` on Windows or `$CLAUDE_CONFIG_DIR/projects` on macOS/Linux (or `~/.claude/projects` when unset) for recent activity and active usage-limit blocks. This covers Claude Code installs where another hook manager is present but AI STATUS is not registered.
 - **Multiple sessions**: the server counts sessions and only hides the section on the last SessionEnd.
 
 ### 3.2 Cursor — hooks (~85%)

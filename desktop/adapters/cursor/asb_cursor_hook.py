@@ -54,7 +54,9 @@ def build_event(data: dict):
         if status and status != "completed":
             return {**base, "event_type": "task_error", "message": ""}
         return {**base, "event_type": "task_done", "message": ""}
-    if hook == "sessionEnd":
+    # Some Cursor-compatible clients and queued turns omit stop. The visible response
+    # finishing is still a safe observational completion signal.
+    if hook in ("afterAgentResponse", "sessionEnd"):
         return {**base, "event_type": "task_done", "message": ""}
     if hook in RUNNING_EVENTS:
         tool = data.get("tool_name") or RUNNING_EVENTS[hook]

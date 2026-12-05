@@ -2,8 +2,8 @@
 // AIStatus+ relay 配置（默认值）。机密写到 config.local.php（已 gitignore）。
 //
 // 鉴权两类密钥：
-//   access_token —— 管理/查看密钥（打开看板、读聚合、管理设备令牌都要它）。空=开放(仅测试)，生产必须设。
-//   每台电脑的推送 token —— 在看板「管理」里生成，存 tokens.json，可单独吊销。
+//   access_token —— 一个中转令牌：桌面上报、聚合读取、看板和管理都可使用。空=开放(仅测试)，生产必须设。
+//   旧版每台电脑 token 仍兼容节点上报/读取，存 tokens.json，可单独吊销；新桌面端无需区分。
 //
 // 数据目录放在【站点目录内】的 data/ —— 宝塔 open_basedir 只允许站点目录+/tmp，放外面 PHP 读不到。
 // 用伪静态 deny 掉 /data/ 防止 tokens.json 被公网直接下载（见 README）。

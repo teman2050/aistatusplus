@@ -2,6 +2,7 @@ use crate::usage::Usage;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
 /// done_event is kept server-side for 5s, then cleared.
@@ -248,14 +249,91 @@ pub struct ToolView {
     pub quota_usage: Option<QuotaUsage>,
 }
 
-/// A tool's rate-limit usage across its windows (Codex: primary = 5h, secondary = weekly).
+/// A tool's rate-limit usage across its windows. Each AI has different ones, and a tool only
+/// fills in the windows its plan actually has — a missing window is `used = 0, reset = 0`, which
+/// readers treat as "no such number" rather than "0% used":
+///   Claude Code — 5h + weekly     (userscript ← claude.ai usage API)
+///   Codex       — normal + Spark  (stored in legacy h5 + weekly compatibility slots)
+///   Cursor      — monthly         (userscript ← cursor.com get-current-period-usage;
+///                                  the plan is billed monthly, so its limit is the billing cycle)
 /// `*_used` is the percent used (0-100); `*_reset` is the epoch-seconds reset time.
-#[derive(Debug, Clone, Serialize)]
+///
+/// Persisted (quota.json): this is a resident value, not live state. It arrives irregularly —
+/// Codex only while a rollout is being written, Claude only while the browser userscript syncs —
+/// so dropping it on restart would blank the board until the next sync happens to land. Each
+/// window carries its own reset epoch, so a restored reading stays truthful until that moment
+/// passes, and readers hide a window once its reset is behind them.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AdditionalQuotaLimit {
+    pub id: String,
+    pub label: String,
+    pub used: f64,
+    pub reset: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ResetCreditCard {
+    pub granted_at: i64,
+    pub expires_at: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct QuotaUsage {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reset_credit_cards: Vec<ResetCreditCard>,
+    /// Independent constraints that cannot fit the legacy hardware summary slots.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub additional_limits: Vec<AdditionalQuotaLimit>,
+    #[serde(default)]
+    pub limits_updated_at: i64,
     pub h5_used: f64,
     pub h5_reset: i64,
     pub week_used: f64,
     pub week_reset: i64,
+    /// Monthly window (Cursor's billing cycle). Defaulted so quota.json written before this
+    /// window existed, and reports from older nodes, still deserialize.
+    #[serde(default)]
+    pub month_used: f64,
+    #[serde(default)]
+    pub month_reset: i64,
+    /// Tokens burned inside the CURRENT window, counted on THIS node from the same session
+    /// deltas the day/month ledger uses. The store owns these numbers: a quota reading pushed
+    /// by a watcher/userscript never carries them, and `set_quota_usage` re-attaches the count
+    /// while the reset moment is unchanged (same window) or zeroes it when the window rolled.
+    /// Readers sum the field across nodes — each machine only counts its own burn.
+    #[serde(default)]
+    pub h5_tokens: u64,
+    #[serde(default)]
+    pub week_tokens: u64,
+    #[serde(default)]
+    pub month_tokens: u64,
+    /// A browser userscript has sampled this account-level reading from the provider website.
+    /// Such a reading includes other computers/cloud work and therefore outranks the local
+    /// rollout watcher until its window expires. Persisted and relayed so restarts do not
+    /// immediately replace it with one machine's older view.
+    #[serde(default)]
+    pub authoritative: bool,
+    /// Provider-side account extras sampled by the browser userscripts. Claude labels the
+    /// component grants as "Promotional credit"; older quota.json files used the inaccurate
+    /// `current_balance` name, which remains a read-only migration alias.
+    #[serde(
+        default,
+        alias = "current_balance",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub promotional_credit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_credits: Option<u32>,
+    /// Provider-reported cumulative number of reset credits granted to this account.
+    /// Unlike the currently available count and its expiry, this fact does not expire with a window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_credits_total_earned: Option<u32>,
+    #[serde(default)]
+    pub reset_credits_expire_at: i64,
+    /// Last successful provider-side extras sample. Promotional-credit-only readings are retained
+    /// for one day across restarts; reset credits additionally remain valid until their own expiry.
+    #[serde(default)]
+    pub extras_updated_at: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -290,11 +368,11 @@ pub struct TaskView {
     pub updated_at: String,
 }
 
-fn display_name(tool_id: &str) -> String {
+pub(crate) fn display_name(tool_id: &str) -> String {
     match tool_id {
         "claude_code" => "Claude Code".to_string(),
-        "codex" => "Codex".to_string(),
-        "cursor" => "Cursor".to_string(),
+        "codex" => "ChatGPT".to_string(),
+        "cursor" => "Grok Build".to_string(),
         other => {
             let mut chars = other.chars();
             match chars.next() {
@@ -310,13 +388,69 @@ const VALID_STATUSES: [&str; 5] = ["running", "waiting", "error", "done_event", 
 /// Throttle interval for the quota scan (reads the file tail) — heavier than the mtime heartbeat, no need to run every request.
 const LIMIT_SCAN_INTERVAL: Duration = Duration::from_secs(5);
 
+/// 窗口 token 计数的落盘节流，对齐 usage.rs 的 SAVE_INTERVAL：都是流水账，丢尾巴不要紧。
+const QUOTA_TOKENS_SAVE_INTERVAL: Duration = Duration::from_secs(15);
+
+fn quota_path(dir: &Path) -> PathBuf {
+    dir.join("quota.json")
+}
+
+fn now_epoch() -> i64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Restore persisted quota readings, dropping any whose windows have all already reset — a
+/// reading with no window still ahead of us describes something that no longer exists, and
+/// showing it after a long shutdown would be a lie rather than a stale truth.
+///
+/// Every window a tool HAS must be checked here, not just some: Cursor only has the monthly one
+/// (its 5h/weekly are 0 by nature), so testing 5h/weekly alone would throw its reading away on
+/// every restart — the exact bug this whole persistence change exists to prevent.
+fn load_quota(dir: &Path) -> HashMap<String, QuotaUsage> {
+    let mut map: HashMap<String, QuotaUsage> = fs::read_to_string(quota_path(dir))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    let now = now_epoch();
+    let alive = |reset: i64| reset > 0 && reset > now;
+    map.retain(|_, q| {
+        q.additional_limits.retain(|limit| {
+            q.limits_updated_at >= now - 3600 && (limit.reset == 0 || alive(limit.reset))
+        });
+        alive(q.h5_reset)
+            || alive(q.week_reset)
+            || alive(q.month_reset)
+            || alive(q.reset_credits_expire_at)
+            || q.reset_credits_total_earned.is_some()
+            || !q.additional_limits.is_empty()
+            || (q.extras_updated_at > 0 && q.extras_updated_at >= now - 24 * 60 * 60)
+    });
+    map
+}
+
+fn save_quota(dir: &Path, map: &HashMap<String, QuotaUsage>) {
+    let _ = fs::create_dir_all(dir);
+    if let Ok(s) = serde_json::to_string_pretty(map) {
+        let _ = fs::write(quota_path(dir), s);
+    }
+}
+
 pub struct Store {
     tools: HashMap<String, ToolView>,
     sessions: HashMap<String, HashSet<String>>, // tool_id -> active sessions
     tasks: HashMap<String, TaskEntry>,
     network: &'static str, // ok / flaky / down, updated by the net probe thread
     last_limit_scan: Instant,
-    quota_usage: HashMap<String, QuotaUsage>, // tool_id -> live window usage (Codex)
+    quota_usage: HashMap<String, QuotaUsage>, // tool_id -> window usage (Codex rollout / Claude userscript)
+    /// 配额落盘目录。None = 纯内存（测试用）；attach_usage 之后才从盘上载入并落盘。
+    quota_dir: Option<PathBuf>,
+    /// 窗口 token 计数有未落盘的增量。token 增量每几秒就来一次，不能像配额百分比那样每次都写盘，
+    /// 走和 usage.json 一样的节流；丢最后十几秒的计数无所谓。
+    quota_tokens_dirty: bool,
+    last_quota_save: Option<Instant>,
     /// 日/月 token 累计。默认纯内存（测试用）；attach_usage 之后才从盘上载入并落盘。
     pub usage: Usage,
 }
@@ -331,13 +465,18 @@ impl Store {
             // subtract one interval so the first call scans immediately
             last_limit_scan: Instant::now() - LIMIT_SCAN_INTERVAL,
             quota_usage: HashMap::new(),
+            quota_dir: None,
+            quota_tokens_dirty: false,
+            last_quota_save: None,
             usage: Usage::default(),
         }
     }
 
-    /// 挂上持久化的用量账本（启动时调用一次，dir = 应用配置目录）。
+    /// 挂上持久化的用量账本 + 配额水位（启动时调用一次，dir = 应用配置目录）。
     pub fn attach_usage(&mut self, dir: &std::path::Path) {
         self.usage = Usage::load(dir);
+        self.quota_dir = Some(dir.to_path_buf());
+        self.quota_usage = load_quota(dir);
     }
 
     /// 记一个工具某会话的累计 token（Codex rollout 走这条；hook 事件走 apply）。
@@ -348,18 +487,175 @@ impl Store {
         session_total: u64,
         model: Option<&str>,
     ) {
-        self.usage
+        let delta = self
+            .usage
             .record_model(tool_id, session, session_total, model);
+        self.add_window_tokens(tool_id, delta, model);
     }
 
-    /// Record a tool's live rate-limit usage (called by the Codex rollout watcher). None clears it.
-    pub fn set_quota_usage(&mut self, tool_id: &str, usage: Option<QuotaUsage>) {
-        match usage {
-            Some(u) => {
-                self.quota_usage.insert(tool_id.to_string(), u);
+    /// Fold a freshly counted token delta into every quota window of this tool that is still
+    /// open (reset moment known and ahead of us). Without an anchor we cannot say which window
+    /// the tokens belong to, so they are deliberately left out rather than guessed into one.
+    fn add_window_tokens(&mut self, tool_id: &str, delta: u64, model: Option<&str>) {
+        if delta > 0 {
+            if let Some(q) = self.quota_usage.get_mut(tool_id) {
+                let now = now_epoch();
+                let mut touched = false;
+                // Codex's normal and Spark quotas are independent model pools. Known normal
+                // models burn only the normal slot; GPT-5.3-Codex-Spark burns only the Spark
+                // slot. Unknown/legacy model names retain the old both-windows fallback.
+                let known_codex_model = tool_id == "codex" && model.is_some();
+                let spark_model = known_codex_model
+                    && model.is_some_and(|name| name.to_ascii_lowercase().contains("spark"));
+                if q.h5_reset > now && (!known_codex_model || !spark_model) {
+                    q.h5_tokens += delta;
+                    touched = true;
+                }
+                if q.week_reset > now && (!known_codex_model || spark_model) {
+                    q.week_tokens += delta;
+                    touched = true;
+                }
+                if q.month_reset > now {
+                    q.month_tokens += delta;
+                    touched = true;
+                }
+                if touched {
+                    self.quota_tokens_dirty = true;
+                }
             }
-            None => {
-                self.quota_usage.remove(tool_id);
+        }
+        self.maybe_save_quota();
+    }
+
+    /// 节流版 quota.json 落盘，只为窗口 token 计数存在（配额百分比变化仍走 set_quota_usage 的立即写）。
+    fn maybe_save_quota(&mut self) {
+        if !self.quota_tokens_dirty {
+            return;
+        }
+        let Some(dir) = &self.quota_dir else { return };
+        if let Some(t) = self.last_quota_save {
+            if t.elapsed() < QUOTA_TOKENS_SAVE_INTERVAL {
+                return;
+            }
+        }
+        save_quota(dir, &self.quota_usage);
+        self.quota_tokens_dirty = false;
+        self.last_quota_save = Some(Instant::now());
+    }
+
+    /// Record a tool's rate-limit usage (Codex rollout watcher / Claude userscript). None clears it.
+    /// Writes through to disk only on a real change — callers re-report the same reading every few
+    /// seconds, and that must not turn into a disk write every few seconds.
+    pub fn set_quota_usage(&mut self, tool_id: &str, usage: Option<QuotaUsage>) {
+        // Window token counters are owned by this store (add_window_tokens), never by the caller:
+        // an unchanged reset means the same window is still running, so the count carries over;
+        // a different reset means a new window, whose burn starts at 0 again.
+        let usage = usage.map(|mut u| {
+            let old = self.quota_usage.get(tool_id);
+            let carry = |same: bool, kept: u64| if same { kept } else { 0 };
+            u.h5_tokens = carry(old.is_some_and(|o| o.h5_reset == u.h5_reset), old.map_or(0, |o| o.h5_tokens));
+            u.week_tokens = carry(old.is_some_and(|o| o.week_reset == u.week_reset), old.map_or(0, |o| o.week_tokens));
+            u.month_tokens = carry(old.is_some_and(|o| o.month_reset == u.month_reset), old.map_or(0, |o| o.month_tokens));
+            u
+        });
+        let changed = match usage {
+            Some(u) => {
+                let same = self.quota_usage.get(tool_id) == Some(&u);
+                if !same {
+                    self.quota_usage.insert(tool_id.to_string(), u);
+                }
+                !same
+            }
+            None => self.quota_usage.remove(tool_id).is_some(),
+        };
+        if changed {
+            if let Some(dir) = &self.quota_dir {
+                save_quota(dir, &self.quota_usage);
+                // The whole map just hit the disk, so any pending token deltas went with it.
+                self.quota_tokens_dirty = false;
+                self.last_quota_save = Some(Instant::now());
+            }
+        }
+    }
+
+    /// Local watcher fallback for providers that also have an account-level browser snapshot.
+    /// Once a still-live authoritative reading exists, a local rollout may keep contributing
+    /// token deltas but must not replace the provider-wide percentage/reset pair.
+    pub fn set_quota_usage_fallback(&mut self, tool_id: &str, usage: QuotaUsage) {
+        let now = now_epoch();
+        // ChatGPT's browser source owns every window it reports. A partial provider response is
+        // merged by the endpoint, so either still-live window keeps the account snapshot intact.
+        let authoritative_alive = self
+            .quota_usage
+            .get(tool_id)
+            .is_some_and(|q| q.authoritative && (q.h5_reset > now || q.week_reset > now));
+        if !authoritative_alive {
+            let mut usage = usage;
+            if let Some(provider) = self.quota_usage.get(tool_id) {
+                if provider.limits_updated_at > now - 3600 {
+                    usage.additional_limits = provider.additional_limits.clone();
+                    usage.limits_updated_at = provider.limits_updated_at;
+                }
+                // Normal and Spark are sampled from different Codex sessions. A scan that sees
+                // only one must not erase the other still-live independent limit.
+                if usage.h5_reset <= 0 && provider.h5_reset > now {
+                    usage.h5_used = provider.h5_used;
+                    usage.h5_reset = provider.h5_reset;
+                }
+                if usage.week_reset <= 0 && provider.week_reset > now {
+                    usage.week_used = provider.week_used;
+                    usage.week_reset = provider.week_reset;
+                }
+                // A rollout fallback only owns quota windows. Account extras come from the
+                // browser and must survive local activity, even when the browser did not return
+                // a usable weekly window in the same sample.
+                let extras_fresh =
+                    provider.extras_updated_at > 0
+                        && provider.extras_updated_at >= now - 24 * 60 * 60;
+                if extras_fresh {
+                    usage.promotional_credit = provider.promotional_credit.clone();
+                }
+                // The cumulative provider fact does not expire with a quota window. Carry the last
+                // reading through a local rollout fallback even if the browser has not refreshed.
+                usage.reset_credits_total_earned = provider.reset_credits_total_earned;
+                let reset_credits_live =
+                    provider.reset_credits_expire_at > now
+                        || (provider.reset_credits_expire_at <= 0 && extras_fresh);
+                if reset_credits_live {
+                    usage.reset_credit_cards = provider.reset_credit_cards.clone();
+                    usage.reset_credits = provider.reset_credits;
+                    usage.reset_credits_expire_at = provider.reset_credits_expire_at;
+                }
+                if usage.promotional_credit.is_some()
+                    || usage.reset_credits.is_some()
+                    || usage.reset_credits_total_earned.is_some()
+                {
+                    usage.extras_updated_at = provider.extras_updated_at;
+                }
+            }
+            self.set_quota_usage(tool_id, Some(usage));
+        }
+    }
+
+    /// Authoritatively set a tool's window token counts from an external snapshot, overwriting
+    /// whatever set_quota_usage's carry produced. Cursor is the only user: its per-window tokens
+    /// come from the cloud (the userscript sums the billing cycle), not from local deltas the way
+    /// add_window_tokens accumulates them for Claude/Codex — so it must overwrite, not add.
+    /// Call AFTER set_quota_usage (which creates the window with its reset). No-op if the tool has
+    /// no quota reading yet, or the value is unchanged. Persists on a real change.
+    pub fn set_window_tokens(&mut self, tool_id: &str, month_tokens: u64) {
+        let changed = match self.quota_usage.get_mut(tool_id) {
+            Some(q) if q.month_tokens != month_tokens => {
+                q.month_tokens = month_tokens;
+                true
+            }
+            _ => false,
+        };
+        if changed {
+            if let Some(dir) = &self.quota_dir {
+                save_quota(dir, &self.quota_usage);
+                self.quota_tokens_dirty = false;
+                self.last_quota_save = Some(Instant::now());
             }
         }
     }
@@ -388,8 +684,10 @@ impl Store {
             ev.tokens,
             ev.session_id.as_deref().or(ev.task_id.as_deref()),
         ) {
-            self.usage
+            let delta = self
+                .usage
                 .record_model(&ev.tool_id, sid, total, ev.model.as_deref());
+            self.add_window_tokens(&ev.tool_id, delta, ev.model.as_deref());
         }
         match ev.event_type.as_str() {
             "tool_connected" => {
@@ -625,6 +923,20 @@ impl Store {
         q
     }
 
+    /// One tool's stored quota reading, for sources that can only see SOME windows and must
+    /// merge rather than overwrite (see the Claude handler in server.rs).
+    pub fn quota_usage_for(&self, tool_id: &str) -> Option<QuotaUsage> {
+        self.quota_usage.get(tool_id).cloned()
+    }
+
+    /// Every tool's quota reading, keyed by tool_id — independent of whether that tool is
+    /// currently connected. `tools_snapshot` only lists tools that are running right now, but a
+    /// quota (like the token ledger) is a resident value: Codex's Spark percentage doesn't stop
+    /// existing because Codex isn't open. Readers that show resident values use this.
+    pub fn quota_usage_snapshot(&self) -> HashMap<String, QuotaUsage> {
+        self.quota_usage.clone()
+    }
+
     pub fn tools_snapshot(&self) -> Vec<ToolView> {
         let quota = self.quota_by_tool();
         let mut v: Vec<ToolView> = self
@@ -664,6 +976,378 @@ impl Store {
 
 #[cfg(test)]
 mod tests {
+
+    fn qu(h5: f64, h5_reset: i64, week: f64, week_reset: i64) -> QuotaUsage {
+        QuotaUsage { h5_used: h5, h5_reset, week_used: week, week_reset, ..Default::default() }
+    }
+
+    /// Cursor's shape: a monthly window only (billed monthly), no 5h/weekly.
+    fn qu_month(month: f64, month_reset: i64) -> QuotaUsage {
+        QuotaUsage { month_used: month, month_reset, ..Default::default() }
+    }
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("aistatus-quota-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// The blank-board bug: a quota reading arrives irregularly (Codex only while a rollout is
+    /// written, Claude only while the browser syncs), so losing it on restart left the board
+    /// empty until the next sync happened to land.
+    #[test]
+    fn quota_survives_a_restart() {
+        let dir = temp_dir("restart");
+        let future = now_epoch() + 3600;
+        {
+            let mut s = Store::new();
+            s.attach_usage(&dir);
+            s.set_quota_usage("codex", Some(qu(62.5, future, 41.0, future + 86400)));
+        }
+        let mut fresh = Store::new();
+        fresh.attach_usage(&dir);
+        let got = fresh.quota_usage_snapshot();
+        assert_eq!(got.get("codex"), Some(&qu(62.5, future, 41.0, future + 86400)));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A reading whose windows have both already reset describes a window that no longer exists;
+    /// restoring it after a long shutdown would be a lie, not a stale truth.
+    #[test]
+    fn quota_expired_windows_are_not_restored() {
+        let dir = temp_dir("expired");
+        let past = now_epoch() - 3600;
+        {
+            let mut s = Store::new();
+            s.attach_usage(&dir);
+            s.set_quota_usage("codex", Some(qu(62.5, past, 41.0, past)));
+        }
+        let mut fresh = Store::new();
+        fresh.attach_usage(&dir);
+        assert!(fresh.quota_usage_snapshot().is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// One window still live is enough to keep the reading.
+    #[test]
+    fn quota_keeps_a_reading_while_any_window_lives() {
+        let dir = temp_dir("partial");
+        let (past, future) = (now_epoch() - 3600, now_epoch() + 86400);
+        {
+            let mut s = Store::new();
+            s.attach_usage(&dir);
+            s.set_quota_usage("codex", Some(qu(62.5, past, 41.0, future)));
+        }
+        let mut fresh = Store::new();
+        fresh.attach_usage(&dir);
+        assert!(fresh.quota_usage_snapshot().contains_key("codex"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn independent_only_limits_survive_restart_but_stale_limits_do_not() {
+        let dir = temp_dir("independent-limits");
+        let mut q = QuotaUsage {
+            additional_limits: vec![AdditionalQuotaLimit { id: "other_models".into(), label: "Other Models".into(), used: 27.5, reset: 0 }],
+            limits_updated_at: now_epoch(),
+            ..Default::default()
+        };
+        save_quota(&dir, &HashMap::from([("cursor".to_string(), q.clone())]));
+        assert_eq!(load_quota(&dir).get("cursor").unwrap().additional_limits, q.additional_limits);
+        q.limits_updated_at = now_epoch() - 3601;
+        save_quota(&dir, &HashMap::from([("cursor".to_string(), q)]));
+        assert!(load_quota(&dir).is_empty());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn provider_wide_quota_blocks_local_fallback_until_the_window_expires() {
+        let future = now_epoch() + 86400;
+        let mut s = Store::new();
+        let mut web = qu(0.0, 0, 32.0, future);
+        web.authoritative = true;
+        s.set_quota_usage("codex", Some(web));
+        s.set_quota_usage_fallback("codex", qu(0.0, 0, 91.0, future));
+        assert_eq!(s.quota_usage_snapshot()["codex"].week_used, 32.0);
+
+        let mut expired = s.quota_usage_snapshot()["codex"].clone();
+        expired.week_reset = now_epoch() - 1;
+        s.set_quota_usage("codex", Some(expired));
+        s.set_quota_usage_fallback("codex", qu(0.0, 0, 47.0, future + 86400));
+        let got = &s.quota_usage_snapshot()["codex"];
+        assert_eq!(got.week_used, 47.0);
+        assert!(!got.authoritative);
+    }
+
+    #[test]
+    fn provider_wide_h5_also_blocks_local_fallback_while_live() {
+        let future = now_epoch() + 3600;
+        let mut s = Store::new();
+        let mut web = qu(40.0, future, 0.0, 0);
+        web.authoritative = true;
+        s.set_quota_usage("codex", Some(web));
+        s.set_quota_usage_fallback("codex", qu(91.0, future, 47.0, future + 86400));
+        let got = &s.quota_usage_snapshot()["codex"];
+        assert_eq!(got.h5_used, 40.0);
+        assert_eq!(got.week_used, 0.0);
+    }
+
+    #[test]
+    fn local_fallback_keeps_live_browser_reset_credits() {
+        let now = now_epoch();
+        let future = now + 14 * 86400;
+        let mut s = Store::new();
+        let mut browser = qu(0.0, 0, 0.0, 0);
+        browser.reset_credits = Some(2);
+        browser.reset_credits_total_earned = Some(7);
+        browser.reset_credits_expire_at = future;
+        browser.extras_updated_at = now;
+        s.set_quota_usage("codex", Some(browser));
+
+        s.set_quota_usage_fallback("codex", qu(0.0, 0, 47.0, future));
+        let got = &s.quota_usage_snapshot()["codex"];
+        assert_eq!(got.week_used, 47.0, "local weekly fallback should still update");
+        assert_eq!(
+            got.reset_credits,
+            Some(2),
+            "local rollout must not erase browser reset credits"
+        );
+        assert_eq!(got.reset_credits_total_earned, Some(7));
+        assert_eq!(got.reset_credits_expire_at, future);
+        assert_eq!(got.extras_updated_at, now);
+    }
+
+    #[test]
+    fn cumulative_reset_grants_survive_restart_without_a_live_window() {
+        let dir = temp_dir("reset-grants");
+        {
+            let mut s = Store::new();
+            s.attach_usage(&dir);
+            s.set_quota_usage(
+                "codex",
+                Some(QuotaUsage {
+                    reset_credits_total_earned: Some(7),
+                    extras_updated_at: now_epoch(),
+                    ..Default::default()
+                }),
+            );
+        }
+        let mut fresh = Store::new();
+        fresh.attach_usage(&dir);
+        assert_eq!(
+            fresh.quota_usage_snapshot()["codex"].reset_credits_total_earned,
+            Some(7)
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Clearing must reach the disk too, or the cleared value would come back on restart.
+    #[test]
+    fn quota_clear_is_persisted() {
+        let dir = temp_dir("clear");
+        let future = now_epoch() + 3600;
+        {
+            let mut s = Store::new();
+            s.attach_usage(&dir);
+            s.set_quota_usage("codex", Some(qu(10.0, future, 20.0, future)));
+            s.set_quota_usage("codex", None);
+        }
+        let mut fresh = Store::new();
+        fresh.attach_usage(&dir);
+        assert!(fresh.quota_usage_snapshot().is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Callers re-report the same reading every few seconds; that must not rewrite the file
+    /// every few seconds.
+    #[test]
+    fn quota_rewrites_only_on_a_real_change() {
+        let dir = temp_dir("idempotent");
+        let future = now_epoch() + 3600;
+        let mut s = Store::new();
+        s.attach_usage(&dir);
+        s.set_quota_usage("codex", Some(qu(10.0, future, 20.0, future)));
+        let first = fs::metadata(quota_path(&dir)).unwrap().modified().unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        s.set_quota_usage("codex", Some(qu(10.0, future, 20.0, future))); // same reading
+        let second = fs::metadata(quota_path(&dir)).unwrap().modified().unwrap();
+        assert_eq!(first, second, "unchanged reading rewrote the file");
+        s.set_quota_usage("codex", Some(qu(11.0, future, 20.0, future))); // moved
+        let third = fs::metadata(quota_path(&dir)).unwrap().modified().unwrap();
+        assert!(third >= second);
+        assert_eq!(s.quota_usage_snapshot()["codex"].h5_used, 11.0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Cursor's monthly window survives a restart like the others, and is kept alive by its own
+    /// reset — the 5h/weekly fields being 0 must not make it look expired.
+    #[test]
+    fn cursor_monthly_quota_survives_a_restart() {
+        let dir = temp_dir("cursor-month");
+        let cycle_end = now_epoch() + 14 * 86400;
+        {
+            let mut s = Store::new();
+            s.attach_usage(&dir);
+            s.set_quota_usage("cursor", Some(qu_month(43.0, cycle_end)));
+        }
+        let mut fresh = Store::new();
+        fresh.attach_usage(&dir);
+        let got = fresh.quota_usage_snapshot();
+        assert_eq!(got.get("cursor"), Some(&qu_month(43.0, cycle_end)));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// quota.json written before the monthly window existed must still load (serde default).
+    #[test]
+    fn quota_json_without_month_still_loads() {
+        let dir = temp_dir("legacy-json");
+        let future = now_epoch() + 3600;
+        fs::write(
+            quota_path(&dir),
+            format!(
+                r#"{{"codex":{{"h5_used":62.5,"h5_reset":{future},"week_used":41.0,"week_reset":{future},"current_balance":"$88.00"}}}}"#
+            ),
+        )
+        .unwrap();
+        let mut s = Store::new();
+        s.attach_usage(&dir);
+        let got = s.quota_usage_snapshot();
+        let codex = got.get("codex").expect("legacy reading dropped");
+        assert_eq!(codex.h5_used, 62.5);
+        assert_eq!(codex.month_used, 0.0); // no monthly window -> stays "no such number"
+        assert_eq!(codex.month_reset, 0);
+        assert_eq!(codex.promotional_credit.as_deref(), Some("$88.00"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A store with no directory attached (tests, first run before attach) must not panic.
+    #[test]
+    fn quota_without_a_dir_stays_in_memory() {
+        let mut s = Store::new();
+        s.set_quota_usage("codex", Some(qu(5.0, 1, 6.0, 2)));
+        assert_eq!(s.quota_usage_snapshot().len(), 1);
+    }
+
+    /// Session deltas land only in windows that are open (reset known and ahead): a passed
+    /// weekly reset must not keep collecting, and the first report only sets the watermark.
+    #[test]
+    fn window_tokens_count_deltas_into_open_windows_only() {
+        let (future, past) = (now_epoch() + 3600, now_epoch() - 60);
+        let mut s = Store::new();
+        s.set_quota_usage("codex", Some(qu(10.0, future, 20.0, past)));
+        s.record_tokens_model("codex", "s1", 1_000, None); // first sighting: baseline only
+        s.record_tokens_model("codex", "s1", 4_000, None); // +3000
+        let q = s.quota_usage_snapshot().remove("codex").unwrap();
+        assert_eq!(q.h5_tokens, 3_000);
+        assert_eq!(q.week_tokens, 0, "a passed window must not collect tokens");
+    }
+
+    /// Tokens for a tool with no known quota window go nowhere (no anchor to hang them on),
+    /// and the day/month ledger still gets them.
+    #[test]
+    fn window_tokens_without_an_anchor_are_left_out() {
+        let mut s = Store::new();
+        s.record_tokens_model("codex", "s1", 1_000, None);
+        s.record_tokens_model("codex", "s1", 2_000, None);
+        assert!(s.quota_usage_snapshot().is_empty());
+        let snap = s.usage.snapshot();
+        assert_eq!(snap["tools"][0]["d"], 1_000);
+    }
+
+    /// A re-reported reading with the same reset is the same window still running: the counted
+    /// tokens must survive it. A new reset means a new window, whose count starts over at 0 —
+    /// per window, so a rolled 5h must not clear the still-running weekly count.
+    #[test]
+    fn window_tokens_carry_across_same_window_updates_and_reset_on_a_new_window() {
+        let future = now_epoch() + 3600;
+        let mut s = Store::new();
+        s.set_quota_usage("codex", Some(qu(10.0, future, 20.0, future + 86400)));
+        s.record_tokens_model("codex", "s1", 1_000, None);
+        s.record_tokens_model("codex", "s1", 3_000, None); // +2000 into both windows
+        s.set_quota_usage("codex", Some(qu(15.0, future, 22.0, future + 86400))); // same windows
+        let q = s.quota_usage_snapshot().remove("codex").unwrap();
+        assert_eq!((q.h5_tokens, q.week_tokens), (2_000, 2_000));
+
+        s.set_quota_usage("codex", Some(qu(1.0, future + 7200, 23.0, future + 86400))); // 5h rolled
+        let q = s.quota_usage_snapshot().remove("codex").unwrap();
+        assert_eq!(q.h5_tokens, 0, "a new 5h window starts from zero");
+        assert_eq!(q.week_tokens, 2_000, "the weekly window kept running");
+    }
+
+    /// Window token counts are part of the persisted reading: a restart mid-window must not
+    /// forget what this machine already burned in it.
+    #[test]
+    fn window_tokens_survive_a_restart() {
+        let dir = temp_dir("win-tokens");
+        let future = now_epoch() + 3600;
+        {
+            let mut s = Store::new();
+            s.attach_usage(&dir);
+            s.set_quota_usage("codex", Some(qu(10.0, future, 20.0, future + 86400)));
+            s.record_tokens_model("codex", "s1", 1_000, None);
+            s.record_tokens_model("codex", "s1", 3_000, None); // +2000
+            // a moved percentage flushes the map immediately, tokens included
+            s.set_quota_usage("codex", Some(qu(11.0, future, 20.0, future + 86400)));
+        }
+        let mut fresh = Store::new();
+        fresh.attach_usage(&dir);
+        let q = fresh.quota_usage_snapshot().remove("codex").unwrap();
+        assert_eq!((q.h5_tokens, q.week_tokens), (2_000, 2_000));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The hook-event path (apply) feeds the same window counters as the rollout path.
+    #[test]
+    fn window_tokens_flow_from_hook_events_too() {
+        let future = now_epoch() + 3600;
+        let mut s = Store::new();
+        s.set_quota_usage("claude_code", Some(qu(30.0, future, 40.0, future + 86400)));
+        for total in [10_000u64, 25_000] {
+            s.apply(IncomingEvent {
+                tool_id: "claude_code".into(),
+                event_type: "task_update".into(),
+                workspace: None,
+                cwd: None,
+                session_id: Some("sess".into()),
+                task_id: Some("t1".into()),
+                status: Some("running".into()),
+                message: None,
+                tokens: Some(total),
+                model: None,
+                transcript_path: None,
+                quota_reset: None,
+                timestamp: Some("2026-07-18T10:00:00+08:00".into()),
+            });
+        }
+        let q = s.quota_usage_snapshot().remove("claude_code").unwrap();
+        assert_eq!((q.h5_tokens, q.week_tokens), (15_000, 15_000));
+    }
+
+    /// Cursor's window token is an authoritative cloud snapshot (the userscript sums the billing
+    /// cycle), so set_window_tokens OVERWRITES — it never accumulates the way add_window_tokens
+    /// does for Claude/Codex. It also no-ops before the cursor window exists, and survives a
+    /// same-window percentage re-report (carry) until the next snapshot overwrites it.
+    #[test]
+    fn cursor_window_token_is_an_authoritative_overwrite() {
+        let cycle_end = now_epoch() + 14 * 86400;
+        let mut s = Store::new();
+        // No cursor reading yet: nothing to attach the count to.
+        s.set_window_tokens("cursor", 5_000);
+        assert!(s.quota_usage_snapshot().get("cursor").is_none());
+
+        s.set_quota_usage("cursor", Some(qu_month(43.0, cycle_end)));
+        s.set_window_tokens("cursor", 5_000);
+        assert_eq!(s.quota_usage_snapshot()["cursor"].month_tokens, 5_000);
+        s.set_window_tokens("cursor", 8_000); // new snapshot replaces, not += 13_000
+        assert_eq!(s.quota_usage_snapshot()["cursor"].month_tokens, 8_000);
+
+        // Same cycle, only the percentage moved: the count carries, then the next snapshot wins.
+        s.set_quota_usage("cursor", Some(qu_month(44.0, cycle_end)));
+        assert_eq!(s.quota_usage_snapshot()["cursor"].month_tokens, 8_000);
+        s.set_window_tokens("cursor", 9_500);
+        assert_eq!(s.quota_usage_snapshot()["cursor"].month_tokens, 9_500);
+    }
     use super::*;
 
     #[test]
@@ -773,7 +1457,7 @@ mod tests {
         let tools = s.tools_snapshot();
         assert_eq!(tools.len(), 1);
         assert_eq!(tools[0].tool_id, "codex");
-        assert_eq!(tools[0].tool_name, "Codex");
+        assert_eq!(tools[0].tool_name, "ChatGPT");
         assert_eq!(tools[0].status, "connected");
     }
 

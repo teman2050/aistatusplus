@@ -1,7 +1,7 @@
 <?php
 // 复制为 config.local.php 并填写（config.local.php 已被 gitignore）。
 return [
-    // 管理/查看密钥：打开网页看板、读取聚合状态、在管理里增删设备令牌都要它。
+    // 中转令牌：桌面上报、读取所有电脑汇总和打开网页看板都使用这一项。
     // 设一个只有你知道的长随机串。忘了就改这里再重进。
     'access_token' => 'CHANGE_ME_to_a_long_random_admin_secret',
 

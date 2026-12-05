@@ -2,23 +2,36 @@ import { useCallback, useEffect, useRef } from "react";
 import type { CSSProperties, MouseEvent as ReactMouseEvent } from "react";
 import { LogicalSize } from "@tauri-apps/api/dpi";
 import { currentMonitor, getCurrentWindow } from "@tauri-apps/api/window";
+import appPackage from "../package.json";
+import { FullBoard } from "./components/FullBoard";
 import { QuotaIcon } from "./components/QuotaIcon";
+import { QuotaWarningIcon } from "./components/QuotaWarningIcon";
 import { ToolSection } from "./components/ToolSection";
-import { useConfig } from "./core/config";
+import { nextViewMode, useConfig } from "./core/config";
+import type { ViewMode } from "./core/config";
 import { t } from "./core/i18n";
-import { formatQuotaShort, toolAccent, toolBadge } from "./core/status";
+import { formatQuotaShort, quotaWarnings, toolAccent, toolBadge } from "./core/status";
+import { compareToolIds, toolName } from "./core/tools";
 import { useAgentState } from "./core/useAgentState";
+import { useNodes } from "./core/useNodes";
 
 const USE_MOCK = import.meta.env.VITE_USE_MOCK === "1";
 const WINDOW_DIAGNOSTICS = import.meta.env.VITE_WINDOW_DIAGNOSTICS === "1";
 const DIAG_TOGGLE_COMPACT = import.meta.env.VITE_DIAG_TOGGLE_COMPACT === "1";
 const IN_TAURI = "__TAURI_INTERNALS__" in window;
 const IS_WINDOWS = navigator.userAgent.includes("Windows");
-const WINDOWS_WIDGET_WIDTH = 300;
+const WINDOWS_WIDGET_WIDTH = 260;
+// Full mode has five quota columns. Keeping it at the 260px normal-mode width forces the
+// countdown/reset and window-token columns to overlap on Windows text scaling, so only the
+// complete view gets a small width allowance while compact/normal stay unchanged.
+const WINDOWS_FULL_WIDGET_WIDTH = 304;
 const LEGACY_WIDGET_WIDTH = 360;
 const WIDGET_WIDTH = IS_WINDOWS ? WINDOWS_WIDGET_WIDTH : LEGACY_WIDGET_WIDTH;
 const MIN_WIDGET_HEIGHT = 56;
 const LEGACY_MAX_HEIGHT = 520;
+// The full view stacks every machine plus two more blocks, so it needs far more room than the
+// normal view's cap; the screen work area still bounds it (see fitWindow).
+const LEGACY_FULL_MAX_HEIGHT = 860;
 const LEGACY_MIN_COMPACT_HEIGHT = 56;
 const LEGACY_MIN_EMPTY_HEIGHT = 128;
 const LEGACY_MIN_TOOL_HEIGHT = 240;
@@ -99,23 +112,47 @@ async function recordWindowDiag(label: string, payload: Record<string, unknown>)
 export default function App() {
   const { tools, tasks, network } = useAgentState(USE_MOCK);
   const [cfg, updateCfg] = useConfig();
-  // compact/expand is config-driven (double-click the widget or the menu-bar toggle);
-  // both windows stay in sync via the config-changed event
-  const compact = cfg.compact;
-  const connected = tools.filter(
-    (t) => t.status === "connected" && (cfg.tools_enabled[t.tool_id] ?? true),
-  );
-  const boardClassName = ["board", compact ? "compact" : "", IS_WINDOWS ? "win" : ""]
+  // The view is config-driven (click the title, double-click the widget, or the menu-bar
+  // control); both windows stay in sync via the config-changed event.
+  // dev helper: ?mode=full / compact / normal forces the view in browser preview (like ?net=)
+  const forcedMode = new URLSearchParams(window.location.search).get("mode");
+  const mode: ViewMode =
+    forcedMode === "full" || forcedMode === "compact" || forcedMode === "normal"
+      ? forcedMode
+      : cfg.view_mode;
+  const compact = mode === "compact";
+  const full = mode === "full";
+  // Normal/compact keep the narrow width; full mode reserves enough room for every quota field.
+  const targetWidth = IS_WINDOWS && full ? WINDOWS_FULL_WIDGET_WIDTH : WIDGET_WIDTH;
+  // Only the full view reads the aggregate, so the relay poll idles in the other two.
+  const nodes = useNodes(full && (IN_TAURI || USE_MOCK));
+  const connected = tools
+    .filter((t) => t.status === "connected" && (cfg.tools_enabled[t.tool_id] ?? true))
+    .sort((a, b) => compareToolIds(a.tool_id, b.tool_id));
+  const boardClassName = ["board", compact ? "compact" : "", full ? "full" : "", IS_WINDOWS ? "win" : ""]
     .filter(Boolean)
     .join(" ");
-  const layoutSignature = [
-    compact ? "compact" : "expanded",
-    network,
-    connected.map((t) => `${t.tool_id}:${t.quota ?? ""}`).join("|"),
-    tasks
-      .map((t) => `${t.tool_id}:${t.task_id}:${t.visible_status}:${t.quota_reset ?? ""}`)
-      .join("|"),
-  ].join(";");
+  const layoutSignature = full
+    ? [
+        "full",
+        nodes.source,
+        nodes.error,
+        nodes.nodes
+          .map(
+            (n) =>
+              `${n.id}:${n.online}:${n.network}:${n.tools.map((t) => `${t.tool_id}${t.quota ?? ""}`).join(",")}:${n.tasks.length}`,
+          )
+          .join("|"),
+      ].join(";")
+    : [
+        compact ? "compact" : "expanded",
+        network,
+        connected.map((t) => `${t.tool_id}:${t.quota ?? ""}`).join("|"),
+        tasks
+          .map((t) => `${t.tool_id}:${t.task_id}:${t.visible_status}:${t.quota_reset ?? ""}`)
+          .join("|"),
+      ].join(";");
+  const cycleMode = () => updateCfg({ view_mode: nextViewMode(mode) });
   const boardRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
   const fitRun = useRef(0);
@@ -143,9 +180,17 @@ export default function App() {
   const onBoardMouseUp = () => {
     press.current = null;
   };
+  // Double-click anywhere cycles too: in compact mode the title is hidden, so this is the way back.
   const onBoardDoubleClick = () => {
     if (!IN_TAURI) return;
-    updateCfg({ compact: !cfg.compact }); // double-click toggles compact/expand
+    cycleMode();
+  };
+  // A click on the title cycles the view. Dragging the widget by its title stays safe: once a
+  // drag starts the OS consumes the release, so no click follows it.
+  const onTitleClick = (e: ReactMouseEvent) => {
+    if (!IN_TAURI) return;
+    e.stopPropagation();
+    cycleMode();
   };
 
   const fitWindow = useCallback(async (reason: string) => {
@@ -163,19 +208,23 @@ export default function App() {
         : content.querySelector(".tool-section, .compact-row")
           ? LEGACY_MIN_TOOL_HEIGHT
           : LEGACY_MIN_EMPTY_HEIGHT;
+      // The full view can outgrow the normal cap; keep it inside the screen's work area anyway.
+      const maxHeight = board.classList.contains("full")
+        ? Math.min(LEGACY_FULL_MAX_HEIGHT, window.screen.availHeight - SCREEN_MARGIN)
+        : LEGACY_MAX_HEIGHT;
       const target = Math.min(
-        LEGACY_MAX_HEIGHT,
+        maxHeight,
         Math.max(minHeight, measurement.targetBase + LEGACY_HEIGHT_SAFETY),
       );
       if (
-        lastAppliedSize.current.width === WIDGET_WIDTH &&
+        lastAppliedSize.current.width === targetWidth &&
         Math.abs(lastAppliedSize.current.height - target) <= HEIGHT_TOLERANCE
       ) {
         return;
       }
-      lastAppliedSize.current = { width: WIDGET_WIDTH, height: target };
+      lastAppliedSize.current = { width: targetWidth, height: target };
       try {
-        await win.setSize(new LogicalSize(WIDGET_WIDTH, target));
+        await win.setSize(new LogicalSize(targetWidth, target));
       } catch {
         lastAppliedSize.current = { width: 0, height: 0 };
         // Ignore window resize failures; the next layout tick will retry.
@@ -210,7 +259,7 @@ export default function App() {
     const beforeInner = await win.innerSize().catch(() => undefined);
     const beforeOuter = await win.outerSize().catch(() => undefined);
     if (
-      lastAppliedSize.current.width === WIDGET_WIDTH &&
+      lastAppliedSize.current.width === targetWidth &&
       Math.abs(lastAppliedSize.current.height - target) <= HEIGHT_TOLERANCE
     ) {
       void recordWindowDiag("main-fit-skip", {
@@ -228,9 +277,9 @@ export default function App() {
       });
       return;
     }
-    lastAppliedSize.current = { width: WIDGET_WIDTH, height: target };
+    lastAppliedSize.current = { width: targetWidth, height: target };
     try {
-      await win.setSize(new LogicalSize(WIDGET_WIDTH, target));
+      await win.setSize(new LogicalSize(targetWidth, target));
       window.setTimeout(() => {
         void (async () => {
           const afterInner = await win.innerSize().catch(() => undefined);
@@ -255,7 +304,7 @@ export default function App() {
     } catch {
       lastAppliedSize.current = { width: 0, height: 0 };
     }
-  }, [compact, connected.length]);
+  }, [compact, full, connected.length, targetWidth]);
 
   const requestFit = useCallback((reason: string) => {
     window.clearTimeout(fitTimer.current);
@@ -298,12 +347,12 @@ export default function App() {
     diagToggleStarted.current = true;
     const timers = [
       window.setTimeout(() => {
-        void recordWindowDiag("diag-toggle-compact", { compact: true });
-        updateCfg({ compact: true });
+        void recordWindowDiag("diag-toggle-compact", { view_mode: "compact" });
+        updateCfg({ view_mode: "compact" });
       }, 5000),
       window.setTimeout(() => {
-        void recordWindowDiag("diag-toggle-compact", { compact: false });
-        updateCfg({ compact: false });
+        void recordWindowDiag("diag-toggle-compact", { view_mode: "normal" });
+        updateCfg({ view_mode: "normal" });
       }, 9000),
     ];
     return () => {
@@ -322,13 +371,27 @@ export default function App() {
       onDoubleClick={onBoardDoubleClick}
     >
       <div ref={contentRef} className="board-content">
-        {/* no title bar when compact, to stay minimal; the title lives only in the menu-bar panel */}
-        {!compact && (
-          <header className="board-header">
-            <span>AIStatus+</span>
-          </header>
-        )}
-        {connected.map((tool) => {
+        <header className={compact ? "board-header compact-bar" : "board-header"}>
+          {!compact ? (
+            <span
+              className="board-title"
+              title={t("mode_hint")}
+              onClick={onTitleClick}
+              onDoubleClick={(e) => e.stopPropagation()}
+            >
+              AIStatus+ <span className="board-version">v{appPackage.version}</span>
+            </span>
+          ) : (
+            <span className="board-version compact-version">v{appPackage.version}</span>
+          )}
+          {full && (
+            <span className="board-head-meta">
+              {t("mode_full")} · {nodes.nodes.length} {t("machines")}
+            </span>
+          )}
+        </header>
+        {full && <FullBoard state={nodes} toolsEnabled={cfg.tools_enabled} />}
+        {!full && connected.map((tool) => {
           const toolTasks = tasks.filter((t) => t.tool_id === tool.tool_id);
           const style = { "--accent": toolAccent(tool.tool_id) } as CSSProperties;
           if (compact) {
@@ -337,17 +400,24 @@ export default function App() {
             if (tool.quota) {
               return (
                 <div key={tool.tool_id} className="compact-row" style={style}>
-                  <span className="tool-name">{tool.tool_name}</span>
+                  <span className="tool-name">{toolName(tool.tool_id, tool.tool_name)}</span>
                   <QuotaIcon />
                   <span className="quota-count">{formatQuotaShort(tool.quota)}</span>
                 </div>
               );
             }
             const badge = toolBadge(toolTasks, network);
+            const hasQuotaWarning = tool.quota_usage
+              ? quotaWarnings(tool.quota_usage).length > 0
+              : false;
             return (
               <div key={tool.tool_id} className="compact-row" style={style}>
-                <span className="tool-name">{tool.tool_name}</span>
-                <span className={`status-icon ${badge.cls}`}>{badge.glyph}</span>
+                <span className="tool-name">{toolName(tool.tool_id, tool.tool_name)}</span>
+                {hasQuotaWarning && badge.cls === "online" ? (
+                  <QuotaWarningIcon />
+                ) : (
+                  <span className={`status-icon ${badge.cls}`}>{badge.glyph}</span>
+                )}
               </div>
             );
           }
@@ -360,7 +430,7 @@ export default function App() {
             />
           );
         })}
-        {connected.length === 0 && (
+        {!full && connected.length === 0 && (
           <div className="board-empty">{t("no_tools")}</div>
         )}
       </div>

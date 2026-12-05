@@ -19,7 +19,10 @@ import time
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 HOOK_SCRIPT = REPO_ROOT / "adapters" / "claude-code" / "asb_hook.py"
-SETTINGS = Path.home() / ".claude" / "settings.json"
+# Windows reads this as %CLAUDE_CONFIG_DIR%; macOS/Linux use $CLAUDE_CONFIG_DIR.
+# Path.home()/.claude remains the cross-platform default when no override is configured.
+CLAUDE_CONFIG_DIR = Path(os.environ.get("CLAUDE_CONFIG_DIR") or (Path.home() / ".claude"))
+SETTINGS = CLAUDE_CONFIG_DIR / "settings.json"
 EVENTS = [
     "SessionStart",
     "UserPromptSubmit",

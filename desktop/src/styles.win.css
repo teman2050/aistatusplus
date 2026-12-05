@@ -3,24 +3,62 @@
    maintained Mac-first. Loaded after styles.css; the .win specificity wins anyway. */
 
 .board.win {
+  --win-line: rgba(112, 156, 190, 0.16);
+  --win-line-strong: rgba(132, 177, 211, 0.24);
+  --win-card: rgba(7, 20, 32, 0.7);
+  --win-card-deep: rgba(3, 13, 23, 0.58);
+  /* A quiet blue-black shell mirrors the reference without changing theme behaviour. */
+  background:
+    radial-gradient(circle at 82% -8%, rgba(22, 69, 103, 0.24), transparent 42%),
+    color-mix(in srgb, #06111d 42%, var(--bg));
   background-clip: padding-box;
-  border: 1px solid var(--widget-edge);
-  padding: 3px 4px 0;
+  border: 1px solid var(--win-line-strong);
+  border-radius: 12px;
+  padding: 5px 6px 2px;
   font-size: 8px;
+  -webkit-backdrop-filter: blur(14px);
+  backdrop-filter: blur(14px);
   box-shadow:
-    0 0 0 1px var(--widget-edge),
-    0 14px 34px rgba(0, 0, 0, 0.24);
+    inset 0 1px 0 rgba(255, 255, 255, 0.025),
+    0 0 0 1px rgba(0, 0, 0, 0.42),
+    0 16px 38px rgba(0, 0, 0, 0.3);
 }
 
 .board.win.compact {
-  padding: 2px 4px 0;
+  padding: 3px 6px 1px;
 }
 
 .board.win .board-header {
+  font-size: 7px;
+  letter-spacing: 0.8px;
+  padding: 1px 2px 4px;
+  margin-bottom: 4px;
+  border-color: var(--win-line);
+}
+
+.board.win .board-title {
+  color: var(--fg);
+  font-size: 7px;
+  font-weight: 650;
+  letter-spacing: 0.2px;
+}
+
+.board.win .board-version {
+  margin-left: 3px;
   font-size: 5.8px;
-  letter-spacing: 1px;
-  padding: 0 1px 2px;
-  margin-bottom: 3px;
+  font-weight: 500;
+  color: var(--dim2);
+}
+
+.board.win .board-head-meta {
+  color: var(--dim);
+  font-size: 7px;
+  font-variant-numeric: tabular-nums;
+}
+
+.board.win .board-header.compact-bar {
+  padding: 0 1px 1px;
+  margin-bottom: 0;
 }
 
 .board.win .tool-section::before,
@@ -136,12 +174,292 @@
   font-weight: 520;
 }
 
-.board.win .quota-warn-icon,
-.panel.win .quota-warn-icon {
-  font-size: 8px;
+/* full view: same blocks as styles.css, scaled to the Windows widget's smaller type */
+.board.win.full {
+  padding: 4px 5px 5px;
 }
 
-.board.win .quota-warn-text {
+.board.win .full-node,
+.board.win .full-sec {
+  box-sizing: border-box;
+  border: 1px solid var(--win-line);
+  border-radius: 7px;
+  background: var(--win-card);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.018);
+}
+
+.board.win .full-node {
+  padding: 3px 4px 4px;
+}
+
+.board.win .full-node-head {
+  gap: 4px;
+  align-items: center;
+  min-height: 11px;
+  padding: 0 2px 2px;
+  margin-bottom: 2px;
+  border: 0;
+  border-bottom: 1px solid rgba(112, 156, 190, 0.1);
+  border-radius: 0;
+  background: transparent;
+}
+
+.board.win .full-node + .full-node {
+  margin-top: 5px;
+}
+
+.board.win .full-node-name {
+  font-size: 7px;
+  font-weight: 560;
+  letter-spacing: 0.1px;
+}
+
+.board.win .full-node-offline {
+  font-size: 7px;
+}
+
+.board.win .full-sec {
+  margin-top: 5px;
+  padding: 5px 5px 4px;
+  border-top: 1px solid var(--win-line);
+}
+
+.board.win .quota-warning-icon,
+.panel.win .quota-warning-icon {
+  flex-basis: 9px;
+  width: 9px;
+  height: 9px;
+}
+
+.board.win .full-sec-head {
+  gap: 4px;
+  align-items: center;
+  min-height: 11px;
+  margin-bottom: 2px;
+  padding: 0 2px 2px;
+  border-bottom: 1px solid rgba(112, 156, 190, 0.1);
+}
+
+.board.win .full-sec-meta {
+  font-size: 7.5px;
+}
+
+.board.win .full-sec-title {
+  color: var(--fg);
+  font-size: 7px;
+  font-weight: 560;
+  letter-spacing: 0.1px;
+}
+
+.board.win .full-sec-title,
+.board.win .full-sec-meta {
+  white-space: nowrap;
+}
+
+.board.win .full-sec-sep {
+  padding: 0 3px;
+}
+
+.board.win .full-use-resets {
+  grid-template-columns: 32px repeat(3, minmax(0, 1fr));
+  column-gap: 3px;
+  padding: 2px 4px;
+  font-size: 7px;
+}
+
+.board.win .full-quota-group,
+.board.win .full-use-row {
+  font-size: 7.5px;
+  line-height: 1.2;
+}
+
+/* 真机 WebView 会把 .board.win 的小字撑到 ~14px+，名字与配额并排放会挤成两条空白带
+   （名字列为「Claude Code」留宽 → 短名 Codex/Cursor 留空；数字列各自被压到放不下）。
+   所以完整视图把【工具名单独占一行】做成小标题，下面的配额行独占整行宽度：短名不再留空、
+   数字（84%/14d00h/239.8m）都放得下不裁切，窗口也能更窄。 */
+.board.win .full-quota-group {
+  display: block;
+  padding-left: 10px;
+  padding-right: 14px;
+  padding-top: 3px;
+  padding-bottom: 3px;
+}
+
+.board.win .full-quota-name {
+  display: block;
+  margin-bottom: 2px;
+}
+
+.board.win .full-quota-group + .full-quota-group {
+  margin-top: 2px;
+  border-top: 1px solid rgba(112, 156, 190, 0.1);
+}
+
+.board.win .full-use-row {
+  grid-template-columns: 60px minmax(0, 1fr) 46px;
+  column-gap: 5px;
+  padding: 4px 5px 4px 10px;
+}
+
+.board.win .full-use-row + .full-use-row {
+  border-top: 1px solid rgba(112, 156, 190, 0.1);
+}
+
+.board.win .full-quota-metrics {
+  gap: 0;
+}
+
+.board.win .full-quota-metric {
+  /* 完整视图保留全部五列：窗口 | 进度条 | 剩余% | 倒计时+到期 | 窗口 token。
+     右侧文本按 Windows 放大后的真实字宽预留空间，不靠省略号或隐藏字段解决。 */
+  grid-template-columns: 18px minmax(40px, 1fr) 31px 125px 45px;
+  column-gap: 2px;
+  min-height: 8px;
+}
+
+.board.win .full-quota-group::before,
+.board.win .full-use-row::before {
+  left: 2px;
+  top: 4px;
+  bottom: 4px;
+  width: 2px;
+}
+
+.board.win .full-quota-win {
+  min-width: 0;
+}
+
+.board.win .full-gauge {
+  height: 5px;
+  border-color: rgba(150, 177, 198, 0.2);
+  background: rgba(150, 177, 198, 0.12);
+}
+
+.board.win .full-quota-pct {
+  min-width: 0;
+}
+
+.board.win .full-quota-reset {
+  min-width: 0;
+  text-align: left;
+  overflow: hidden;
+  text-overflow: clip;
+}
+
+.board.win .full-quota-tokens {
+  display: block;
+  min-width: 0;
+  text-align: right;
+  overflow: hidden;
+  text-overflow: clip;
+}
+
+.board.win .full-quota-none {
+  grid-column: 1 / 6;
+}
+
+.board.win .full-quota-extra {
+  grid-template-columns: 42px 48px minmax(0, 1fr);
+  column-gap: 3px;
+  min-height: 9px;
+  margin-left: 4.5px;
+}
+
+.board.win.full .full-quota-extra {
+  font-family: inherit;
+  font-size: 7px;
+  font-weight: 400;
+  line-height: 1.2;
+}
+
+.board.win.full .full-quota-extra-value {
+  font-weight: 600;
+}
+
+.board.win.full .full-reset-cards {
+  font-family: inherit;
+  font-size: 7px;
+  font-weight: 400;
+  line-height: 1.2;
+  margin: 4px 0 0 4.5px;
+  padding: 3px 4px;
+}
+.board.win.full .full-reset-cards summary,
+.board.win.full .full-reset-card-info { font-size: inherit; font-weight: 400; }
+.board.win.full .full-reset-cards b { font-size: inherit; font-weight: 600; }
+.board.win.full .full-reset-card-info { gap: 3px 5px; padding-top: 4px; }
+
+/* Windows full-view typography contract. Token usage is the visual baseline: every repeated
+   information level uses one font/size/weight/color across tasks, quota and usage. */
+.board.win.full .tool-name,
+.board.win.full .full-quota-name,
+.board.win.full .full-use-name {
+  font-family: inherit;
+  font-size: 7px;
+  font-weight: 400;
+  line-height: 1.2;
+  letter-spacing: 0;
+  color: var(--dim);
+}
+
+.board.win.full .marquee,
+.board.win.full .idle-text,
+.board.win.full .full-sec-meta {
+  font-family: inherit;
+  font-size: 7.5px;
+  font-weight: 400;
+  line-height: 1.2;
+  color: var(--dim2);
+}
+
+.board.win.full .task-time,
+.board.win.full .task-tokens,
+.board.win.full .full-use-total {
+  font-family: inherit;
+  font-size: 7px;
+  font-weight: 600;
+  line-height: 1.2;
+  color: var(--fg);
+}
+
+.board.win.full .full-quota-reset,
+.board.win.full .full-quota-tokens {
+  font-family: inherit;
+  font-size: 7px;
+  font-weight: 400;
+  line-height: 1.2;
+  color: var(--dim2);
+}
+
+.board.win.full .full-quota-reset.restored {
+  color: var(--green);
+}
+
+/* The task area needs calmer breathing room than the intentionally compact 5h/week quota rows. */
+.board.win.full .tool-section {
+  padding-left: 10px;
+  padding-right: 4px;
+  padding-top: 4px;
+  padding-bottom: 4px;
+}
+
+.board.win.full .tool-section + .tool-section {
+  border-color: rgba(112, 156, 190, 0.1);
+}
+
+.board.win.full .tool-header {
+  padding-bottom: 1px;
+}
+
+.board.win.full .task-row {
+  min-height: 12px;
+  line-height: 12px;
+}
+
+.board.win .full-note {
+  margin-bottom: 4px;
+  padding: 2px 4px;
+  border-radius: 3px;
   font-size: 7px;
 }
 
@@ -174,12 +492,12 @@
 }
 
 .panel.win .panel-sec {
-  padding: 5px 10px;
+  padding: 7px 10px;
 }
 
 .panel.win .tool-section {
   min-height: 0;
-  padding: 3px 0 3px 8px;
+  padding: 4px 0 5px 8px;
 }
 
 .panel.win .tool-section::before {
@@ -194,6 +512,29 @@
   padding-bottom: 0;
 }
 
+.panel.win .panel-status-sec .tool-header {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  row-gap: 2px;
+}
+
+.panel.win .panel-status-sec .tool-quota-warnings,
+.panel.win .panel-status-sec .tool-quota-blocked {
+  width: 100%;
+  margin-left: 0;
+  justify-content: flex-start;
+  flex-wrap: wrap;
+  overflow: visible;
+  text-align: left;
+}
+
+.panel.win .panel-status-sec .tool-quota-blocked span:last-child,
+.panel.win .panel-status-sec .tool-quota-warning {
+  overflow: visible;
+  text-overflow: clip;
+  white-space: normal;
+}
+
 .panel.win .tool-name {
   font-size: 8px;
   font-weight: 520;
@@ -202,13 +543,28 @@
 
 .panel.win .task-row {
   gap: 3px;
-  line-height: 11px;
+  min-height: 11px;
+  line-height: 10px;
   padding: 0;
 }
 
-.panel.win .status-dot {
-  width: 12px;
-  height: 12px;
+.panel.win .task-name {
+  max-width: 68px;
+  font-size: 7.5px;
+}
+
+.panel.win .marquee,
+.panel.win .idle-text {
+  min-width: 0;
+  font-size: 7px;
+  line-height: 1.3;
+}
+
+.panel.win .task-time,
+.panel.win .task-tokens {
+  font-size: 6.5px;
+  line-height: 1.2;
+  font-weight: 400;
 }
 
 .panel.win .panel-sec::after {
@@ -218,20 +574,48 @@
 
 .panel.win .panel-label {
   font-size: 7px;
-  margin-bottom: 1px;
+  margin-bottom: 3px;
+}
+
+.panel.win .panel-onboard-title {
+  font-size: 8px;
+  margin-bottom: 2px;
+}
+
+.panel.win .panel-onboard-hint {
+  font-size: 7px;
+  line-height: 1.45;
+}
+
+.panel.win .panel-mode-hint {
+  margin: 2px 0 3px;
 }
 
 .panel.win .row {
   grid-template-columns: minmax(4em, max-content) minmax(70px, 1fr) auto;
   column-gap: 5px;
   row-gap: 2px;
-  padding: 1px 0;
+  min-height: 18px;
+  padding: 2px 0;
   font-size: 8px;
+  line-height: 1.35;
+}
+
+.panel.win .panel-mode-row {
+  padding-top: 3px;
+  padding-bottom: 3px;
 }
 
 .panel.win .row-val {
   font-size: 7px;
   min-width: 23px;
+}
+
+.panel.win .row input.panel-input {
+  min-width: 70px;
+  border-radius: 5px;
+  font-size: 8px;
+  padding: 3px 5px;
 }
 
 .panel.win .sw {
@@ -250,11 +634,61 @@
 
 .panel.win .seg {
   border-radius: 7px;
+  gap: 1px;
+  padding: 1px;
 }
 
 .panel.win .seg button {
+  border-radius: 5px;
   font-size: 8px;
-  padding: 2px 7px;
+  line-height: 1.25;
+  padding: 3px 7px;
+}
+
+.panel.win .seg button + button {
+  border-left: 0;
+}
+
+.panel.win .panel-mode-row .seg {
+  min-width: 140px;
+}
+
+.panel.win .panel-mode-row .seg button {
+  flex: 1 1 0;
+}
+
+.panel.win .panel-opacity-row input[type="range"] {
+  width: 100%;
+  height: 12px;
+  margin: 0;
+  appearance: none;
+  -webkit-appearance: none;
+  border-radius: 2px;
+  background: linear-gradient(
+    to right,
+    var(--green) 0 var(--range-fill),
+    rgba(128, 128, 128, 0.36) var(--range-fill) 100%
+  );
+  background-size: 100% 3px;
+  background-position: center;
+  background-repeat: no-repeat;
+}
+
+.panel.win .panel-opacity-row input[type="range"]::-webkit-slider-runnable-track {
+  height: 3px;
+  border-radius: 2px;
+  background: transparent;
+}
+
+.panel.win .panel-opacity-row input[type="range"]::-webkit-slider-thumb {
+  width: 10px;
+  height: 10px;
+  margin-top: -3.5px;
+  appearance: none;
+  -webkit-appearance: none;
+  border: 0;
+  border-radius: 50%;
+  background: var(--green);
 }
 
 .panel.win .chips {

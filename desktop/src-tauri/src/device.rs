@@ -21,6 +21,13 @@ use tiny_http::{Method, Request, Server};
 const PROTOCOL_VERSION: u64 = 1;
 const DISCOVERY_MAGIC: &[u8] = b"AISP_DISCOVER v1";
 const DISCOVERY_PORT: u16 = 7789;
+#[cfg(not(test))]
+const DEVICE_BIND_HOST: &str = "0.0.0.0";
+// Cargo test produces a newly hashed test executable after every rebuild. Binding that
+// disposable binary to every network interface makes Windows Firewall prompt for it again.
+// Loopback is sufficient for the socket integration tests and leaves production LAN access intact.
+#[cfg(test)]
+const DEVICE_BIND_HOST: &str = "127.0.0.1";
 
 // Device screens are small; truncate server-side so firmware stays dumb.
 const TXT_CHARS: usize = 40;
@@ -77,7 +84,7 @@ pub fn apply(store: Arc<Mutex<Store>>, enabled: bool, port: u16, token: &str) {
         return;
     }
 
-    let server = match Server::http(("0.0.0.0", port)) {
+    let server = match Server::http((DEVICE_BIND_HOST, port)) {
         Ok(s) => Arc::new(s),
         Err(e) => {
             eprintln!("[ai-status] device API failed to start (port {port}): {e}");
@@ -111,13 +118,15 @@ pub fn apply(store: Arc<Mutex<Store>>, enabled: bool, port: u16, token: &str) {
         port,
         token: token.to_string(),
     });
-    eprintln!("[ai-status] device API on 0.0.0.0:{port} (discovery on UDP {DISCOVERY_PORT})");
+    eprintln!(
+        "[ai-status] device API on {DEVICE_BIND_HOST}:{port} (discovery on UDP {DISCOVERY_PORT})"
+    );
 }
 
 /// Answers device pairing broadcasts: the device learns this PC's IP from the
 /// reply packet's source address, so nothing is ever hardcoded.
 fn discovery_loop(stop: Arc<AtomicBool>, http_port: u16) {
-    let sock = match UdpSocket::bind(("0.0.0.0", DISCOVERY_PORT)) {
+    let sock = match UdpSocket::bind((DEVICE_BIND_HOST, DISCOVERY_PORT)) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("[ai-status] device discovery failed to bind (UDP {DISCOVERY_PORT}): {e}");

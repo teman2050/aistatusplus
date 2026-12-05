@@ -37,10 +37,10 @@ export function TaskRow({ task }: { task: TaskInfo }) {
       <StatusIcon status={task.visible_status} />
       <span className="task-name" title={task.workspace}>{task.workspace}</span>
       <MarqueeText text={taskText(task)} />
-      {task.tokens != null && (
-        <span className="task-tokens">{formatTokens(task.tokens)}</span>
-      )}
       <span className="task-time">{formatElapsed(task.elapsed_seconds)}</span>
+      {task.tokens != null && (
+        <span className="task-tokens">· {formatTokens(task.tokens)}</span>
+      )}
     </div>
   );
 }

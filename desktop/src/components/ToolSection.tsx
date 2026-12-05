@@ -1,8 +1,10 @@
 import type { CSSProperties } from "react";
 import { t } from "../core/i18n";
 import { formatQuotaRow, quotaWarnings, toolAccent } from "../core/status";
+import { toolName } from "../core/tools";
 import type { NetworkStatus, TaskInfo, ToolInfo } from "../core/types";
 import { QuotaIcon } from "./QuotaIcon";
+import { QuotaWarningIcon } from "./QuotaWarningIcon";
 import { TaskRow } from "./TaskRow";
 
 /**
@@ -16,14 +18,20 @@ export function ToolSection({
   tool,
   tasks,
   network,
+  showQuotaWarnings = true,
 }: {
   tool: ToolInfo;
   tasks: TaskInfo[];
   network: NetworkStatus;
+  showQuotaWarnings?: boolean;
 }) {
   const style = { "--accent": toolAccent(tool.tool_id) } as CSSProperties;
-  // Approaching-limit warnings (Codex 5h / weekly), shown before the account is actually blocked.
-  const warnings = tool.quota_usage ? quotaWarnings(tool.quota_usage) : [];
+  const name = toolName(tool.tool_id, tool.tool_name);
+  // Approaching-limit warnings (ChatGPT normal / Spark), shown before the account is blocked.
+  const warnings =
+    showQuotaWarnings && tool.quota_usage
+      ? quotaWarnings(tool.quota_usage, Date.now(), tool.tool_id)
+      : [];
   // Quota exhaustion is tool-level: the whole account hit its limit, so hide all its tasks and
   // show one red quota row + countdown/reset time.
   // Network trouble is a separate signal, still shown under quota (otherwise the user can't tell
@@ -32,7 +40,7 @@ export function ToolSection({
     return (
       <section className="tool-section" style={style}>
         <div className="tool-header">
-          <span className="tool-name">{tool.tool_name}</span>
+          <span className="tool-name">{name}</span>
           <span className="tool-quota-blocked">
             <QuotaIcon />
             <span>{formatQuotaRow(tool.quota)}</span>
@@ -50,7 +58,7 @@ export function ToolSection({
   return (
     <section className="tool-section" style={style}>
       <div className="tool-header">
-        <span className="tool-name">{tool.tool_name}</span>
+        <span className="tool-name">{name}</span>
         {warnings.length > 0 && (
           <span className="tool-quota-warnings" title={warnings.map((w) => w.text).join(" / ")}>
             {warnings.map((w, i) => (
@@ -71,7 +79,11 @@ export function ToolSection({
       {tasks.length === 0
         ? network === "ok" && (
             <div className="task-row">
-              <span className="status-icon online">●</span>
+              {warnings.length > 0 ? (
+                <QuotaWarningIcon />
+              ) : (
+                <span className="status-icon online">●</span>
+              )}
               <span className="idle-text">{t("online")}</span>
             </div>
           )

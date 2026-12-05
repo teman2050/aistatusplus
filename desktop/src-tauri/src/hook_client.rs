@@ -172,22 +172,21 @@ fn build_event(data: &Value) -> Option<Value> {
 }
 
 /// Minimal HTTP/1.1 POST over TcpStream (no extra dependencies; the server is tiny_http on localhost).
-fn post_event(event: &Value) {
+fn post_json(path: &str, value: &Value, timeout: Duration) {
     use std::io::Write;
     use std::net::{SocketAddr, TcpStream};
     let addr_str = api_addr();
-    let body = event.to_string();
+    let body = value.to_string();
     let Ok(addr) = addr_str.parse::<SocketAddr>() else {
         return;
     };
-    let timeout = Duration::from_secs(2);
     let Ok(mut stream) = TcpStream::connect_timeout(&addr, timeout) else {
         return;
     };
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
     let request = format!(
-        "POST /api/events HTTP/1.1\r\nHost: {addr_str}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "POST {path} HTTP/1.1\r\nHost: {addr_str}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     if stream.write_all(request.as_bytes()).is_err() {
@@ -197,31 +196,81 @@ fn post_event(event: &Value) {
     let _ = stream.take(4096).read_to_end(&mut resp); // drain so the server sees a clean close
 }
 
-/// Convert a Cursor hook payload into a unified AgentEvent; None means "not reported".
-/// Mirrors adapters/cursor/asb_cursor_hook.py.
+fn post_event(event: &Value) {
+    post_json("/api/events", event, Duration::from_secs(2));
+}
+
+fn quota_reset_rfc3339(value: &Value) -> Option<String> {
+    if let Some(value) = value.as_str().filter(|value| !value.trim().is_empty()) {
+        return Some(value.to_string());
+    }
+    let epoch = value
+        .as_i64()
+        .or_else(|| value.as_u64().and_then(|value| i64::try_from(value).ok()))?;
+    chrono::DateTime::<chrono::Utc>::from_timestamp(epoch, 0).map(|value| value.to_rfc3339())
+}
+
+fn quota_window(value: &Value) -> Option<Value> {
+    let percent = value["used_percentage"]
+        .as_f64()
+        .or_else(|| value["used_percent"].as_f64())?;
+    if !percent.is_finite() || !(0.0..=100.0).contains(&percent) {
+        return None;
+    }
+    let mut window = json!({"percent": percent});
+    if let Some(reset) = quota_reset_rfc3339(&value["resets_at"]) {
+        window["resetsAt"] = Value::String(reset);
+    }
+    Some(window)
+}
+
+/// Convert Claude Code's documented status-line rate_limits fields into the existing local
+/// Claude quota endpoint payload. Missing windows are omitted so an older/partial Code response
+/// cannot erase the last known value for the other window.
+fn build_claude_usage(data: &Value) -> Option<Value> {
+    let mut out = serde_json::Map::new();
+    if let Some(session) = quota_window(&data["rate_limits"]["five_hour"]) {
+        out.insert("session".to_string(), session);
+    }
+    if let Some(weekly) = quota_window(&data["rate_limits"]["seven_day"]) {
+        out.insert("weekly".to_string(), weekly);
+    }
+    (!out.is_empty()).then_some(Value::Object(out))
+}
+
+/// Read both Agents Window and Grok Build Terminal UI events into the existing tool record.
 fn build_cursor_event(data: &Value) -> Option<Value> {
     // Cursor event -> running heartbeat; value is a fallback label when tool_name is absent.
     // Gating events are listed too: we don't register them, but a legacy or manual install may.
-    const RUNNING_EVENTS: [(&str, &str); 6] = [
+    const RUNNING_EVENTS: &[(&str, &str)] = &[
         ("afterFileEdit", "Edit"),
         ("beforeShellExecution", "Shell"),
         ("afterShellExecution", "Shell"),
         ("beforeReadFile", "Read"),
         ("beforeMCPExecution", "MCP"),
         ("preToolUse", "Tool"),
+        ("postToolUse", "Tool"),
+        ("PreToolUse", "Tool"),
+        ("PostToolUse", "Tool"),
+        ("pre_tool_use", "Tool"),
+        ("post_tool_use", "Tool"),
     ];
 
-    let hook = data["hook_event_name"].as_str().unwrap_or("");
+    let hook = data["hook_event_name"]
+        .as_str()
+        .or(data["hookEventName"].as_str())?;
     let session = data["conversation_id"]
         .as_str()
         .or(data["session_id"].as_str())
+        .or(data["sessionId"].as_str())
         .unwrap_or("unknown");
     let root = data["workspace_roots"][0]
         .as_str()
+        .or(data["workspaceRoot"].as_str())
         .or(data["cwd"].as_str())
         .unwrap_or("");
     let workspace = if root.is_empty() {
-        "Cursor".to_string()
+        crate::store::display_name("cursor")
     } else {
         workspace_from_cwd(root)
     };
@@ -244,9 +293,11 @@ fn build_cursor_event(data: &Value) -> Option<Value> {
 
     match hook {
         // text is localized on the frontend by status; no hardcoded placeholder
-        "beforeSubmitPrompt" => merged(&base, json!({"event_type": "task_started", "message": ""})),
+        "beforeSubmitPrompt" | "UserPromptSubmit" | "user_prompt_submit" => {
+            merged(&base, json!({"event_type": "task_started", "message": ""}))
+        }
         // turn-level status: completed = done; interrupted/errored (non-completed) -> error.
-        "stop" => {
+        "stop" | "Stop" => {
             let status = data["status"].as_str();
             if status.is_some_and(|s| s != "completed") {
                 merged(&base, json!({"event_type": "task_error", "message": ""}))
@@ -254,10 +305,22 @@ fn build_cursor_event(data: &Value) -> Option<Value> {
                 merged(&base, json!({"event_type": "task_done", "message": ""}))
             }
         }
-        "sessionEnd" => merged(&base, json!({"event_type": "task_done", "message": ""})),
+        // Some Cursor-compatible clients and queued turns do not reliably emit stop.
+        // afterAgentResponse still marks the end of the visible answer, so it is an
+        // observational completion fallback rather than leaving the row for the 60m TTL.
+        "afterAgentResponse" | "sessionEnd" | "SessionEnd" | "session_end" => {
+            merged(&base, json!({"event_type": "task_done", "message": ""}))
+        }
+        "StopFailure" | "stop_failure" | "StopCancelled" | "stop_cancelled" => {
+            merged(&base, json!({"event_type": "task_error", "message": ""}))
+        }
         _ => {
             let fallback = RUNNING_EVENTS.iter().find(|(h, _)| *h == hook)?.1;
-            let tool = data["tool_name"].as_str().filter(|s| !s.is_empty()).unwrap_or(fallback);
+            let tool = data["tool_name"]
+                .as_str()
+                .or(data["toolName"].as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(fallback);
             merged(&base, json!({"event_type": "task_update", "status": "running", "message": tool}))
         }
     }
@@ -377,6 +440,84 @@ fn run_stdin(tool: &str, build: fn(&Value) -> Option<Value>, respond: fn(&str) -
     }
 }
 
+fn decode_hex(value: &str) -> Option<String> {
+    if value.len() % 2 != 0 {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(value.len() / 2);
+    for pair in value.as_bytes().chunks_exact(2) {
+        let pair = std::str::from_utf8(pair).ok()?;
+        bytes.push(u8::from_str_radix(pair, 16).ok()?);
+    }
+    String::from_utf8(bytes).ok()
+}
+
+fn statusline_chain_command() -> Option<String> {
+    let args: Vec<String> = std::env::args().collect();
+    let index = args.iter().position(|arg| arg == "--chain-hex")?;
+    args.get(index + 1).and_then(|value| decode_hex(value))
+}
+
+fn forward_statusline(command: &str, input: &str) {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    #[cfg(windows)]
+    let mut process = {
+        let mut process = Command::new("cmd");
+        process.args(["/D", "/S", "/C"]).arg(command);
+        use std::os::windows::process::CommandExt;
+        process.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        process
+    };
+    #[cfg(not(windows))]
+    let mut process = {
+        let mut process = Command::new("/bin/sh");
+        process.args(["-c", command]);
+        process
+    };
+
+    process
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit());
+    let Ok(mut child) = process.spawn() else {
+        return;
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(input.as_bytes());
+    }
+    let Ok(output) = child.wait_with_output() else {
+        return;
+    };
+    let mut stdout = std::io::stdout();
+    let _ = stdout.write_all(&output.stdout);
+    let _ = stdout.flush();
+}
+
+fn run_claude_statusline() {
+    let mut input = String::new();
+    if std::io::stdin().read_to_string(&mut input).is_err() {
+        return;
+    }
+    let trimmed = input.trim_start_matches('\u{feff}').trim();
+    if let Ok(data) = serde_json::from_str::<Value>(trimmed) {
+        if let Some(usage) = build_claude_usage(&data) {
+            // This path is invoked synchronously by Claude's UI. The desktop server is local and
+            // normally answers immediately; cap failure latency tightly so a stopped app cannot
+            // delay the user's pre-existing status line.
+            post_json(
+                "/api/claude-usage",
+                &usage,
+                Duration::from_millis(250),
+            );
+        }
+    }
+    if let Some(command) = statusline_chain_command() {
+        forward_statusline(&command, &input);
+    }
+}
+
 fn run_codex() {
     let args: Vec<String> = std::env::args().collect();
     let Some(pos) = args.iter().position(|a| a == "--hook") else {
@@ -401,6 +542,7 @@ fn run_codex() {
 pub fn run(tool: &str) {
     match tool {
         "claude" => run_stdin("claude", build_event, |_| None),
+        "claude-status" => run_claude_statusline(),
         "cursor" => run_stdin("cursor", build_cursor_event, cursor_response),
         "codex" => run_codex(),
         _ => {}
@@ -513,6 +655,59 @@ mod tests {
         assert!(build_event(&payload("SomethingElse")).is_none());
     }
 
+    #[test]
+    fn claude_statusline_maps_rate_limits_to_local_usage_payload() {
+        let data = json!({
+            "rate_limits": {
+                "five_hour": {
+                    "used_percentage": 37.5,
+                    "resets_at": 1786258800
+                },
+                "seven_day": {
+                    "used_percentage": 61,
+                    "resets_at": "2026-08-15T00:00:00Z"
+                }
+            }
+        });
+        let usage = build_claude_usage(&data).unwrap();
+        assert_eq!(usage["session"]["percent"], 37.5);
+        let session_reset = usage["session"]["resetsAt"].as_str().unwrap();
+        assert!(chrono::DateTime::parse_from_rfc3339(session_reset).is_ok());
+        assert_eq!(usage["weekly"]["percent"], 61.0);
+        assert_eq!(usage["weekly"]["resetsAt"], "2026-08-15T00:00:00Z");
+    }
+
+    #[test]
+    fn claude_statusline_keeps_partial_windows_and_rejects_invalid_percent() {
+        let partial = json!({
+            "rate_limits": {
+                "five_hour": {"used_percent": 42, "resets_at": 1786258800}
+            }
+        });
+        let usage = build_claude_usage(&partial).unwrap();
+        assert_eq!(usage["session"]["percent"], 42.0);
+        assert!(usage.get("weekly").is_none());
+
+        let invalid = json!({
+            "rate_limits": {"five_hour": {"used_percentage": 101}}
+        });
+        assert!(build_claude_usage(&invalid).is_none());
+        assert!(build_claude_usage(&json!({})).is_none());
+    }
+
+    #[test]
+    fn statusline_chain_hex_round_trips_shell_commands() {
+        let command = "jq -r '.model.display_name // \"Claude\"'";
+        let encoded = command
+            .as_bytes()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        assert_eq!(decode_hex(&encoded).as_deref(), Some(command));
+        assert!(decode_hex("abc").is_none());
+        assert!(decode_hex("zz").is_none());
+    }
+
     // ---- cursor ----
 
     fn cursor_payload(hook: &str) -> Value {
@@ -522,6 +717,39 @@ mod tests {
             "workspace_roots": ["/Users/dev/DemoApp"],
             "tool_name": "Bash",
         })
+    }
+
+    #[test]
+    fn grok_build_terminal_events_keep_the_cursor_history_key() {
+        let cases = [
+            ("UserPromptSubmit", "user_prompt_submit", "task_started"),
+            ("PreToolUse", "pre_tool_use", "task_update"),
+            ("PostToolUse", "post_tool_use", "task_update"),
+            ("Stop", "stop", "task_done"),
+            ("StopFailure", "stop_failure", "task_error"),
+            ("StopCancelled", "stop_cancelled", "task_error"),
+            ("SessionEnd", "session_end", "task_done"),
+        ];
+        for (hook, native_hook, expected) in cases {
+            let mut payload = json!({
+                "hook_event_name": hook,
+                "hookEventName": native_hook,
+                "sessionId": "grok-session",
+                "cwd": "/tmp",
+                "workspaceRoot": "/work/grok-project",
+                "toolName": "Read"
+            });
+            let event = build_cursor_event(&payload).expect(hook);
+            assert_eq!(event["tool_id"], "cursor");
+            assert_eq!(event["task_id"], "grok-session");
+            assert_eq!(event["workspace"], "grok-project");
+            assert_eq!(event["event_type"], expected);
+            if expected == "task_update" {
+                assert_eq!(event["message"], "Read");
+            }
+            payload.as_object_mut().unwrap().remove("hook_event_name");
+            assert_eq!(build_cursor_event(&payload).unwrap(), event);
+        }
     }
 
     #[test]
@@ -548,6 +776,13 @@ mod tests {
     }
 
     #[test]
+    fn cursor_agent_response_is_a_completion_fallback() {
+        let ev = build_cursor_event(&cursor_payload("afterAgentResponse")).unwrap();
+        assert_eq!(ev["event_type"], "task_done");
+        assert_eq!(ev["task_id"], "c1");
+    }
+
+    #[test]
     fn cursor_activity_reports_running_with_tool_name() {
         let ev = build_cursor_event(&cursor_payload("afterShellExecution")).unwrap();
         assert_eq!(ev["event_type"], "task_update");
@@ -564,7 +799,7 @@ mod tests {
         assert!(build_cursor_event(&cursor_payload("somethingElse")).is_none());
         let data = json!({"hook_event_name": "sessionEnd"});
         let ev = build_cursor_event(&data).unwrap();
-        assert_eq!(ev["workspace"], "Cursor");
+        assert_eq!(ev["workspace"], "Grok Build");
         assert_eq!(ev["session_id"], "unknown");
     }
 
@@ -574,7 +809,14 @@ mod tests {
         assert_eq!(cursor_response("beforeShellExecution"), Some(r#"{"permission": "ask"}"#));
         assert_eq!(cursor_response("beforeMCPExecution"), Some(r#"{"permission": "ask"}"#));
         // observational events must never get stdout output
-        for hook in ["afterFileEdit", "afterShellExecution", "stop", "sessionEnd", ""] {
+        for hook in [
+            "afterFileEdit",
+            "afterShellExecution",
+            "afterAgentResponse",
+            "stop",
+            "sessionEnd",
+            "",
+        ] {
             assert_eq!(cursor_response(hook), None, "{hook} must stay silent");
         }
     }

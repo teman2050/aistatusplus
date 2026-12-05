@@ -35,6 +35,14 @@ const WATCHED: &[Watched] = &[
         tool_id: "cursor",
         process_name: "Cursor",
     },
+    Watched {
+        tool_id: "cursor",
+        process_name: "Grok Build",
+    },
+    Watched {
+        tool_id: "cursor",
+        process_name: "grok",
+    },
 ];
 
 #[cfg(windows)]
@@ -55,6 +63,11 @@ const WATCHED: &[Watched] = &[
     Watched {
         tool_id: "cursor",
         process_name: "Cursor",
+        path_contains: None,
+    },
+    Watched {
+        tool_id: "cursor",
+        process_name: "grok",
         path_contains: None,
     },
 ];
@@ -94,7 +107,7 @@ fn watched_matches_process(watched: &Watched, exe_name: &str, image_path: Option
 }
 
 #[cfg(windows)]
-fn process_image_path(process_id: u32) -> Option<String> {
+pub(crate) fn process_image_path(process_id: u32) -> Option<String> {
     unsafe {
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, process_id);
         if handle.is_null() {
