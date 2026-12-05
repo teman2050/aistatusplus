@@ -1,16 +1,16 @@
-# AI STATUS
+# AIStatus+ Desktop
 
 **An always-on-top desktop widget + menu-bar app that shows, at a glance, the live status of your AI coding tools — Claude Code, Codex, Grok Build.**
 
-See instantly which tool is working, which is waiting for you, which errored, and which hit its quota — no more juggling terminals and windows. Runs fully **local: no network, nothing leaves your machine.**
+See which tools are working, waiting for you, failing, or running out of quota. The desktop works with one computer out of the box. An optional relay connects multiple computers, the web board, and ESP32 displays.
 
-![Windows English widget](docs/screenshots/windows-english-widget.png)
+[Installation, screenshots, and companion components](../README.md)
 
 ## Why I built it
 
-Running several AI coding sessions at once, I kept getting distracted wondering "how much quota is left, am I about to get rate-limited?" — and constantly switching windows to guess what each tool was doing. AI STATUS is my way to stop worrying about that: it collects the run status and quota of Claude Code / Codex / Grok Build into one small window, so a quick glance tells me everything and I can keep my focus on the actual work.
+Running several AI coding sessions at once, I kept getting distracted wondering "how much quota is left, am I about to get rate-limited?" and switching windows to find out what each tool was doing. AIStatus+ puts those tasks and quotas into one small window.
 
-Down the road I also want it to **track token usage** — partly to know where my tokens go, partly to keep an eye on these AI tools so they can't quietly "black-box" my tokens.
+The local usage ledger shows how many tokens each tool used today and this month.
 
 ## Features
 
@@ -31,63 +31,38 @@ Current plan prices, shared quotas, capture semantics, and verification limits a
 - **Drag anywhere** — grab any spot to reposition; never blocks the center of the screen.
 - **Bilingual UI** — English / Chinese.
 
-When upgrading the relay integration, deploy `relay/php/index.php` first, then install the new desktop build. Older relays do not accept one token for both directions.
-
-## Screenshots
-
-| Windows English | Widget | Compact | Settings panel |
-| :---: | :---: | :---: | :---: |
-| ![Windows English widget](docs/screenshots/windows-english-widget.png) | ![Widget](docs/screenshots/floating-widget.png) | ![Compact](docs/screenshots/floating-compact.png) | ![Settings](docs/screenshots/settings-panel.png) |
+For cloud aggregation, use the desktop and relay setup instructions. [PHP relay](../relay/php/README.md)
 
 ## Install
 
-### macOS (Apple Silicon)
-
-1. Download `AI STATUS_x.y.z_aarch64.dmg` from [Releases](../../releases).
-2. Open the dmg and drag **AI STATUS** into Applications.
-3. The app is unsigned, so on first launch macOS may say "damaged / unidentified developer". Clear the quarantine flag once, then open normally:
-
-   ```bash
-   xattr -cr "/Applications/AI STATUS.app"
-   ```
-
-### Windows (x64)
-
-Windows installers (`.msi` / `-setup.exe`) are built on demand by GitHub Actions on a Windows runner: go to **Actions → release → Run workflow**; artifacts are published to Releases. Unsigned — if SmartScreen warns, click "More info → Run anyway".
-
-> macOS can't build Windows packages locally, so they go through CI (see [.github/workflows/release.yml](.github/workflows/release.yml)). Getting rid of the first-open security prompts entirely requires Apple / Windows code-signing certificates.
+Build an installer from the desktop source. The main README lists the prerequisites, Windows NSIS and macOS DMG commands, and output paths. [Installation and startup](../README.md#安装与启动)
 
 ## Connecting your AI tools
 
-Tool status is reported by **local adapters** (hook / notify scripts) to `127.0.0.1:7799` (a localhost-only port). Adapters send only "tool name / project name / session id / status summary / token count" — **never your prompts, code, full logs, API keys, or environment variables.**
+Local adapters send status and usage to the desktop's loopback API. It starts with `127.0.0.1:7811` and selects a fallback port if needed.
 
-- **Claude Code** — connected automatically: on startup the app registers itself as the hook command in the configured Claude directory: `%CLAUDE_CONFIG_DIR%\settings.json` on Windows or `$CLAUDE_CONFIG_DIR/settings.json` on macOS/Linux. When the variable is unset, every platform falls back to `~/.claude/settings.json` (the binary doubles as the hook client via `--hook claude`, so no Python is needed). It only ever adds/updates/removes its own entries — hooks from other tools are left untouched — and the panel's "Auto-connect Claude Code" toggle removes them again. For development, `adapters/claude-code/asb_hook.py` can still be registered manually. Without any hook, AI STATUS scans recent local transcripts from the same Claude config directory to detect activity and usage-limit/quota blocks.
-- **Codex** — connected automatically: the app points `notify` in `~/.codex/config.toml` at itself (`--hook codex`). Codex has a single notify slot, so an existing notifier is preserved by chaining — its command is kept after `--chain` and re-invoked on every notification — and restored exactly when the panel's "Auto-connect Codex" toggle is turned off. Turn logs are polled automatically either way, including the newer `payload.id` session field and activity events emitted after recent Codex updates. For development, `adapters/codex/asb_notify_chain.sh` can still be wired manually.
+- **Claude Code** — when auto-connect is enabled, the app registers `--hook claude-plus` in `settings.json` in the directory set by `CLAUDE_CONFIG_DIR`, which defaults to `~/.claude`. Turning the setting off removes AIStatus+'s own entries. Recent local transcripts can also reveal active sessions and quota blocks.
+- **ChatGPT / Codex** — the app reads local Codex turn logs. With auto-connect enabled it adds `--hook codex-plus` to the Codex notifier, chains an existing notifier, and restores it when the setting is turned off. The browser adapter adds account-level usage, and a signed-in local Codex can provide available reset cards.
 - **Grok Build** — Agents Window and Terminal UI use the Grok-compatible hooks in `~/.cursor/hooks.json` (`--hook cursor-plus`). The "Auto-connect Grok Build" toggle controls those entries. AIStatus+ reads the billing snapshots from the Terminal UI's `~/.grok/logs/unified.jsonl` after Grok has fetched usage. The same row keeps existing Cursor history and accepts legacy monthly usage from the Cursor browser script.
 
-Without hooks configured, the app also falls back to process detection (pgrep) to show whether a tool is running. To add a new tool, see [docs/detection-spec.md](docs/detection-spec.md).
+The detection specification describes how task events are reported and displayed. [Detection spec](docs/detection-spec.md)
 
 ## Privacy
 
-- **Fully local**: listens only on `127.0.0.1:7799`; no network, no uploads, no telemetry.
-- **Never collected**: prompt content, code content, full logs, API keys, environment variables.
-- Status summaries live only in local memory and are cleared on exit.
-
-## Roadmap
-
-- **Standalone (current, targeting 1.0)** — aggregate the run status and quota of your AI tools on one machine.
-- **2.0 hardware support** — drive a physical device to display status.
-- **3.0 token insight** — track token usage per tool; using the cumulative usage at the last limit hit as a self-calibrating baseline, estimate how far / how long until the next 5h / weekly limit and warn ahead of time; aggregate across devices to compare, and keep AI tools from "black-boxing" tokens.
+- With the relay token empty, the board uses this computer's data. Settings, token history and recent quota snapshots are stored locally.
+- A configured relay receives machine names, status summaries, token usage and quota snapshots over HTTPS. Browser sessions stay in the browser when the optional usage scripts sync.
 
 ## Build from source
 
-```bash
-npm install
-npm run tauri dev      # dev (hot reload)
-npm run tauri build    # build an installer for the current platform
+Run these commands in `desktop/`.
+
+```sh
+npm ci
+npm run tauri -- dev
+npm run tauri -- build
 ```
 
-Stack: Tauri 2 + React + TypeScript (frontend) + Rust (a local HTTP service with zero network dependency).
+The desktop uses Tauri 2, React, TypeScript and Rust.
 
 ## License
 
